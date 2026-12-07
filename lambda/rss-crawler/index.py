@@ -5,6 +5,7 @@ import datetime
 import json
 import logging
 import os
+import socket
 
 import boto3
 import dateutil.parser
@@ -21,6 +22,15 @@ if not os.environ.get("AWS_LAMBDA_LOG_LEVEL"):
 
 # CRAWL_BLOG_URL = json.loads(os.environ["RSS_URL"])
 # NOTIFIERS = json.loads(os.environ["NOTIFIERS"])
+
+# feedparser.parse has no timeout argument and its HTTP client waits forever by default, so a
+# host that accepts the connection and never answers would hold the crawl until the Lambda
+# timeout and the later feeds would not be read. The default applies to sockets opened without
+# a timeout of their own; boto3 sets its own timeouts and is not affected.
+# shortcut: this bounds each connect and read, not a whole fetch; a host that trickles bytes
+# can still take longer. Fetch with an explicit total deadline if that is ever seen.
+FEED_TIMEOUT_SECONDS = 15
+socket.setdefaulttimeout(FEED_TIMEOUT_SECONDS)
 
 DDB_TABLE_NAME = os.environ["DDB_TABLE_NAME"]
 dynamo = boto3.resource("dynamodb")
@@ -144,19 +154,43 @@ def add_blog(rss_name, entries, notifier_name, categories=None):
     """
 
     for entry in entries:
-        if recently_published(entry["published"]):
+        pubdate = entry_date(entry)
+        if pubdate is None:
+            # Skip it, so one entry does not stop the rest of the feed. Using the crawl time
+            # instead would post an old article that lost its date as a new one.
+            logger.warning(f"RSS {rss_name}: skip an entry without a readable date: {entry.get('link')}")
+            continue
+        if recently_published(pubdate):
             excluded = not matches_categories(entry_tags(entry), categories or [])
             write_to_table(
                 entry["link"],
                 entry["title"],
                 rss_name,
-                str2datetime(entry["published"]).isoformat(),
+                str2datetime(pubdate).isoformat(),
                 notifier_name,
                 entry.get("summary", ""),
                 filter_result=EXCLUDED_BY_CATEGORIES if excluded else None,
             )
         else:
             logger.info("Old blog entry. skip: " + entry["title"])
+
+
+def entry_date(entry):
+    """Return the date string of an RSS entry, or None when it has none that can be parsed
+
+    RSS 2.0 items carry <pubDate> (published); Atom entries may carry only <updated>.
+    """
+    for key in ("published", "updated"):
+        value = entry.get(key)
+        if not value:
+            continue
+        try:
+            str2datetime(value)
+        except (ValueError, OverflowError):
+            logger.warning(f"Cannot parse the {key} date of {entry.get('link')}: {value!r}")
+            continue
+        return value
+    return None
 
 
 class FeedError(Exception):
@@ -170,8 +204,11 @@ class CrawlError(Exception):
 def crawl_feed(rss_name, rss_url, notifier_name, categories):
     """Read one RSS feed and write its recent posts
 
+    Each entry is checked against the 7-day window by its own date: the channel date
+    (lastBuildDate or the Atom feed's updated) is optional and is not always kept up to date.
+
     Raises:
-        FeedError: the feed could not be fetched or parsed, or it has no updated date
+        FeedError: the feed could not be fetched or parsed
     """
     rss_result = feedparser.parse(rss_url)
     # default=str: feedparser puts the exception of a failed fetch or parse in the result.
@@ -180,16 +217,8 @@ def crawl_feed(rss_name, rss_url, notifier_name, categories):
     # feedparser does not raise on a network or parse error; it sets bozo_exception instead
     if not rss_result.get("entries") and rss_result.get("bozo_exception") is not None:
         raise FeedError(f"cannot read the feed: {rss_result['bozo_exception']!r}")
-    updated = (rss_result.get("feed") or {}).get("updated")
-    if not updated:
-        raise FeedError("the feed has no updated date")
-    logger.info("RSS updated " + updated)
-    if not recently_published(updated):
-        # Do not process RSS feeds that have not been updated for a certain period of time.
-        # If you want to retrieve from the past, change this number of days and re-import.
-        logger.info("Skip RSS " + rss_name)
-        return
-    add_blog(rss_name, rss_result["entries"], notifier_name, categories)
+    logger.info(f"RSS updated {(rss_result.get('feed') or {}).get('updated')}")
+    add_blog(rss_name, rss_result.get("entries") or [], notifier_name, categories)
 
 
 def handler(event, context):

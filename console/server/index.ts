@@ -29,6 +29,7 @@ import {
   StartBuildCommand,
   BatchGetBuildsCommand,
   DeleteProjectCommand,
+  ListBuildsForProjectCommand,
 } from '@aws-sdk/client-codebuild';
 import {
   IAMClient,
@@ -50,9 +51,14 @@ import {
   type BucketLocationConstraint,
 } from '@aws-sdk/client-s3';
 import { execSync } from 'child_process';
+import { crawlerFailure, type InvokeResult } from './crawlerResult';
 import { CODEBUILD_IMAGE, ensureCodeBuildProject as ensureProject } from './codebuild';
 import { alarmsFromTemplate, type AlarmSettings } from './alarms';
 import { lambdaLogFormatFromTemplate } from './log-format';
+import {
+  GuardError, assertNoRunningBuild, cleanupTenant, contextParameterNames, findRunningBuild,
+  isAlreadyGone, isMissingStackError, webhookParameterNames, type BuildLookup,
+} from './tenantGuard';
 
 const API_PORT = 3456;
 const UI_PORT = 5173;
@@ -422,6 +428,70 @@ function buildDefaultConfig(destination: string, language: string, ssmParamName:
   };
 }
 
+// ─── Tenant checks before a build starts and before cleanup ───
+
+function buildLookup(cb: CodeBuildClient): BuildLookup {
+  return {
+    listBuildIds: async (projectName) =>
+      (await cb.send(new ListBuildsForProjectCommand({ projectName, sortOrder: 'DESCENDING' }))).ids ?? [],
+    buildStatuses: async (ids) => (await cb.send(new BatchGetBuildsCommand({ ids }))).builds ?? [],
+  };
+}
+
+async function stackExists(cf: CloudFormationClient, stackName: string): Promise<boolean> {
+  try {
+    const { Stacks } = await cf.send(new DescribeStacksCommand({ StackName: stackName }));
+    return (Stacks ?? []).some((s) => s.StackStatus !== 'DELETE_COMPLETE');
+  } catch (e) {
+    if (isMissingStackError(e)) return false;
+    throw e;
+  }
+}
+
+// Stop before any change when a notifier would read a webhook parameter that does not
+// exist: the stack only references the parameter by name, so the build would succeed and
+// the notifier would fail on every run. `written` is the parameter this request stores.
+async function assertParametersExist(ssm: SSMClient, ctx: { notifiers?: Record<string, any> }, written?: string) {
+  const names = contextParameterNames(ctx).filter((n) => n !== written);
+  if (names.length === 0) return;
+  const { Parameters } = await ssm.send(new DescribeParametersCommand({
+    ParameterFilters: [{ Key: 'Name', Option: 'Equals', Values: names }],
+    MaxResults: 50,
+  }));
+  const found = new Set((Parameters ?? []).map((p) => p.Name));
+  const missing = names.filter((n) => !found.has(n));
+  if (missing.length) {
+    throw new GuardError(`SSM parameter not found: ${missing.join(', ')}. Enter a Webhook URL or choose an existing parameter.`, 400);
+  }
+}
+
+// Webhook parameter names read by the WhatsNewSummaryNotifier stacks in the Region other than stackName.
+// shortcut: reads the first page of each stack's resources (100), enough for this stack's size.
+async function otherStacksParameterNames(cf: CloudFormationClient, lambda: LambdaClient, stackName: string): Promise<string[]> {
+  const names = new Set<string>();
+  let NextToken: string | undefined;
+  do {
+    const page = await cf.send(new ListStacksCommand({ NextToken }));
+    for (const s of page.StackSummaries ?? []) {
+      if (!s.StackName?.startsWith(STACK_PREFIX) || s.StackName === stackName || s.StackStatus === 'DELETE_COMPLETE') continue;
+      const { StackResourceSummaries } = await cf.send(new ListStackResourcesCommand({ StackName: s.StackName }));
+      for (const r of StackResourceSummaries ?? []) {
+        if (r.ResourceType !== 'AWS::Lambda::Function' || !r.PhysicalResourceId) continue;
+        try {
+          const fn = await lambda.send(new GetFunctionConfigurationCommand({ FunctionName: r.PhysicalResourceId }));
+          for (const n of webhookParameterNames(fn.Environment?.Variables ?? {})) names.add(n);
+        } catch (e) {
+          if (!isAlreadyGone(e)) throw e;
+        }
+      }
+    }
+    NextToken = page.NextToken;
+  } while (NextToken);
+  return [...names];
+}
+
+const errorStatus = (e: unknown) => (e instanceof GuardError ? e.status : 500);
+
 // ─── Deploy endpoints ───
 
 // Helper: upload source and get S3 location
@@ -448,12 +518,22 @@ app.post('/api/deploy', async (req, res) => {
     const defaultRegion = (sts.config as any)?.region?.() ?? 'us-east-1';
     const resolvedRegion = reqRegion || (typeof defaultRegion === 'string' ? defaultRegion : await defaultRegion);
 
+    // A context edited in the GUI may hold only some keys (for example only alarms); the form
+    // still decides the notifier, as it does when no context is sent
+    const ctx = { ...buildDefaultConfig(destination, language, ssmParamName), ...(cdkContext ?? {}) };
+    const writeSsm = !skipSsm && webhookUrl;
+    const cb = new CodeBuildClient({ region: resolvedRegion, credentials });
+    const ssm = new SSMClient({ region: resolvedRegion, credentials });
+
+    // 0. Stop before any change if a build of this tenant runs or a webhook parameter is missing
+    await assertNoRunningBuild(buildLookup(cb), cbProjectName);
+    await assertParametersExist(ssm, ctx, writeSsm ? ssmParamName : undefined);
+
     // 1. Check the source bucket owner and upload source first, so a stop here creates nothing else
     const { bucket, key, commitHash } = await prepareSource(credentials, Account!, resolvedRegion);
 
     // 2. Store webhook URL in SSM (skip if using existing)
-    if (!skipSsm && webhookUrl) {
-      const ssm = new SSMClient({ region: resolvedRegion, credentials });
+    if (writeSsm) {
       await ssm.send(new PutParameterCommand({
         Name: ssmParamName, Type: 'SecureString', Value: webhookUrl, Overwrite: true,
       }));
@@ -462,13 +542,9 @@ app.post('/api/deploy', async (req, res) => {
     // 3. Ensure IAM role and CodeBuild project
     const iam = new IAMClient({ region: resolvedRegion, credentials });
     const roleArn = await ensureIamRole(iam, roleName);
-    const cb = new CodeBuildClient({ region: resolvedRegion, credentials });
     await ensureCodeBuildProject(cb, cbProjectName, roleArn, bucket, key);
 
     // 4. Start build
-    // A context edited in the GUI may hold only some keys (for example only alarms); the form
-    // still decides the notifier, as it does when no context is sent
-    const ctx = { ...buildDefaultConfig(destination, language, ssmParamName), ...(cdkContext ?? {}) };
     const { build } = await cb.send(new StartBuildCommand({
       projectName: cbProjectName,
       environmentVariablesOverride: [
@@ -481,7 +557,7 @@ app.post('/api/deploy', async (req, res) => {
 
     res.json({ buildId: build!.id, projectName: cbProjectName, region: resolvedRegion });
   } catch (e: any) {
-    res.status(500).json({ error: e.message });
+    res.status(errorStatus(e)).json({ error: e.message });
   }
 });
 
@@ -489,29 +565,39 @@ app.post('/api/deploy', async (req, res) => {
 app.post('/api/deploy/update', async (req, res) => {
   const { tenant = '', destination = 'slack', language = 'japanese', webhookUrl, profile = 'default', region, cdkContext, skipSsm, ssmParamName: customSsmName } = req.body;
   const credentials = fromIni({ profile });
-  const { ssmParamName: defaultSsmName, cbProjectName } = deriveNames(tenant);
+  const { ssmParamName: defaultSsmName, cbProjectName, stackName } = deriveNames(tenant);
   const ssmParamName = customSsmName || defaultSsmName;
   const targetRegion = region || 'us-east-1';
 
   try {
+    // A context edited in the GUI may hold only some keys (for example only alarms); the form
+    // still decides the notifier, as it does when no context is sent
+    const ctx = { ...buildDefaultConfig(destination, language, ssmParamName), ...(cdkContext ?? {}) };
+    const writeSsm = !skipSsm && webhookUrl;
+    const cb = new CodeBuildClient({ region: targetRegion, credentials });
+    const ssm = new SSMClient({ region: targetRegion, credentials });
+
+    // Stop before any change if a build of this tenant runs, the stack is gone (an update
+    // would deploy it again), or a webhook parameter is missing
+    await assertNoRunningBuild(buildLookup(cb), cbProjectName);
+    if (!(await stackExists(new CloudFormationClient({ region: targetRegion, credentials }), stackName))) {
+      throw new GuardError(`Stack ${stackName} does not exist in ${targetRegion}. Scan again, or use Deploy New Tenant.`, 404);
+    }
+    await assertParametersExist(ssm, ctx, writeSsm ? ssmParamName : undefined);
+
     // Re-upload source first (checks the bucket owner), then update SSM and the project
     const sts = new STSClient({ credentials });
     const { Account } = await sts.send(new GetCallerIdentityCommand({}));
     const { bucket, key, commitHash } = await prepareSource(credentials, Account!, targetRegion);
-    if (!skipSsm && webhookUrl) {
-      const ssm = new SSMClient({ region: targetRegion, credentials });
+    if (writeSsm) {
       await ssm.send(new PutParameterCommand({
         Name: ssmParamName, Type: 'SecureString', Value: webhookUrl, Overwrite: true,
       }));
     }
     const iam = new IAMClient({ region: targetRegion, credentials });
     const roleArn = await ensureIamRole(iam, deriveNames(tenant).roleName);
-    const cb = new CodeBuildClient({ region: targetRegion, credentials });
     await ensureCodeBuildProject(cb, cbProjectName, roleArn, bucket, key);
 
-    // A context edited in the GUI may hold only some keys (for example only alarms); the form
-    // still decides the notifier, as it does when no context is sent
-    const ctx = { ...buildDefaultConfig(destination, language, ssmParamName), ...(cdkContext ?? {}) };
     const { build } = await cb.send(new StartBuildCommand({
       projectName: cbProjectName,
       environmentVariablesOverride: [
@@ -524,7 +610,7 @@ app.post('/api/deploy/update', async (req, res) => {
 
     res.json({ buildId: build!.id, projectName: cbProjectName, region: targetRegion });
   } catch (e: any) {
-    res.status(500).json({ error: e.message });
+    res.status(errorStatus(e)).json({ error: e.message });
   }
 });
 
@@ -543,11 +629,12 @@ app.post('/api/deploy/destroy', async (req, res) => {
   const targetRegion = region || 'us-east-1';
 
   try {
+    const cb = new CodeBuildClient({ region: targetRegion, credentials });
+    await assertNoRunningBuild(buildLookup(cb), cbProjectName);
     // Upload the current source so the build never runs a zip left by an earlier deploy
     const sts = new STSClient({ credentials });
     const { Account } = await sts.send(new GetCallerIdentityCommand({}));
     const { bucket, key } = await prepareSource(credentials, Account!, targetRegion);
-    const cb = new CodeBuildClient({ region: targetRegion, credentials });
     const destroyBuildspec = [
       'version: 0.2',
       'phases:',
@@ -580,7 +667,7 @@ app.post('/api/deploy/destroy', async (req, res) => {
 
     res.json({ buildId: build!.id, projectName: cbProjectName, region: targetRegion });
   } catch (e: any) {
-    res.status(500).json({ error: e.message });
+    res.status(errorStatus(e)).json({ error: e.message });
   }
 });
 
@@ -589,27 +676,34 @@ app.post('/api/deploy/cleanup', async (req, res) => {
   const { tenant = '', profile = 'default', region } = req.body;
   const actualTenant = tenant === '(default)' ? '' : tenant;
   const credentials = fromIni({ profile });
-  const { ssmParamName, cbProjectName, roleName } = deriveNames(actualTenant);
+  const names = deriveNames(actualTenant);
   const targetRegion = region || 'us-east-1';
-  const errors: string[] = [];
+  const cb = new CodeBuildClient({ region: targetRegion, credentials });
+  const cf = new CloudFormationClient({ region: targetRegion, credentials });
+  const iam = new IAMClient({ region: targetRegion, credentials });
+  const ssm = new SSMClient({ region: targetRegion, credentials });
 
   try {
-    const cb = new CodeBuildClient({ region: targetRegion, credentials });
-    await cb.send(new DeleteProjectCommand({ name: cbProjectName }));
-  } catch (e: any) { errors.push(`CodeBuild: ${e.message}`); }
-
-  try {
-    const iam = new IAMClient({ region: targetRegion, credentials });
-    await iam.send(new DeleteRolePolicyCommand({ RoleName: roleName, PolicyName: 'deploy-policy' }));
-    await iam.send(new DeleteRoleCommand({ RoleName: roleName }));
-  } catch (e: any) { errors.push(`IAM: ${e.message}`); }
-
-  try {
-    const ssm = new SSMClient({ region: targetRegion, credentials });
-    await ssm.send(new DeleteParameterCommand({ Name: ssmParamName }));
-  } catch (e: any) { errors.push(`SSM: ${e.message}`); }
-
-  res.json({ ok: true, errors });
+    const result = await cleanupTenant({
+      runningBuild: () => findRunningBuild(buildLookup(cb), names.cbProjectName),
+      stackExists: () => stackExists(cf, names.stackName),
+      otherStacksParameterNames: () =>
+        otherStacksParameterNames(cf, new LambdaClient({ region: targetRegion, credentials }), names.stackName),
+      deleteProject: () => cb.send(new DeleteProjectCommand({ name: names.cbProjectName })),
+      deleteRole: async () => {
+        try {
+          await iam.send(new DeleteRolePolicyCommand({ RoleName: names.roleName, PolicyName: 'deploy-policy' }));
+        } catch (e) {
+          if (!isAlreadyGone(e)) throw e;
+        }
+        await iam.send(new DeleteRoleCommand({ RoleName: names.roleName }));
+      },
+      deleteParameter: () => ssm.send(new DeleteParameterCommand({ Name: names.ssmParamName })),
+    }, names);
+    res.status(result.ok ? 200 : 500).json(result);
+  } catch (e: any) {
+    res.status(errorStatus(e)).json({ ok: false, error: e.message, errors: [], kept: [] });
+  }
 });
 
 // Build status
@@ -715,15 +809,21 @@ app.post('/api/invoke-crawler', async (req, res) => {
     const entries = Object.entries(notifiers);
     if (entries.length === 0) return res.status(400).json({ error: 'No notifiers config found in stack' });
     // Invoke crawler once per notifier (same payload as EventBridge)
-    const results: any[] = [];
+    const results: InvokeResult[] = [];
     for (const [notifierName, notifier] of entries) {
       const r = await lambda.send(new InvokeCommand({
         FunctionName: crawler.PhysicalResourceId,
         InvocationType: 'RequestResponse',
         Payload: new TextEncoder().encode(JSON.stringify({ notifierName, notifier })),
       }));
-      results.push({ notifierName, statusCode: r.StatusCode, payload: r.Payload ? new TextDecoder().decode(r.Payload) : '' });
+      results.push({
+        notifierName, statusCode: r.StatusCode, functionError: r.FunctionError,
+        payload: r.Payload ? new TextDecoder().decode(r.Payload) : '',
+      });
     }
+    // A crawler exception still returns StatusCode 200, so report FunctionError as a failure
+    const failure = crawlerFailure(results);
+    if (failure) return res.status(502).json({ error: failure, functionName: crawler.PhysicalResourceId, results });
     res.json({ functionName: crawler.PhysicalResourceId, results });
   } catch (e: any) {
     res.status(500).json({ error: e.message });
