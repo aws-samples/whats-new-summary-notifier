@@ -1,4 +1,5 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
+import { pollBuild } from './buildPoll';
 
 import { ConsoleNotes, ModeNote, TestNote } from './ConsoleNotes';
 
@@ -77,6 +78,9 @@ export function App() {
   }>({ modelRegion: '', modelIds: [], notifiers: {}, summarizers: {}, alarms: {} });
   const [destroyConfirm, setDestroyConfirm] = useState('');
   const [buildInfo, setBuildInfo] = useState<BuildInfo | null>(null);
+  // One build at a time: while a build runs, no other deploy, update or destroy starts,
+  // so the build console (and a destroy's cleanup) stays bound to that build
+  const buildRunning = buildInfo?.status === 'IN_PROGRESS';
   const [buildMinimized, setBuildMinimized] = useState(false);
   const [deploying, setDeploying] = useState(false);
   const [testingStack, setTestingStack] = useState('');
@@ -234,6 +238,7 @@ export function App() {
   // ─── Deploy actions ───
 
   const openDeploy = (mode: DeployMode, stack?: Stack) => {
+    if (mode && buildRunning) { showToast('Wait for the running build to finish', false); return; }
     setDeployMode(mode);
     setDeployTarget(stack ?? null);
     setDestroyConfirm('');
@@ -286,6 +291,7 @@ export function App() {
   };
 
   const submitDeploy = async () => {
+    if (buildRunning) { showToast('Wait for the running build to finish', false); return; }
     setDeploying(true);
     // Parse config JSON if provided
     let cdkContext: any = undefined;
@@ -357,35 +363,40 @@ export function App() {
     setTestingStack('');
   };
 
-  // Poll build status & logs
+  // Poll build status & logs. The poll belongs to one build: it restarts only when the
+  // build changes, each poll waits for the previous one, and every update checks the build
+  // ID, so a late response for an earlier build cannot change a later one.
   useEffect(() => {
-    if (!buildInfo || buildInfo.status !== 'IN_PROGRESS') return;
-    const interval = setInterval(async () => {
-      try {
-        const [statusRes, logsRes] = await Promise.all([
-          api(`/api/deploy/status?buildId=${encodeURIComponent(buildInfo.buildId)}&profile=${encodeURIComponent(profile)}&region=${encodeURIComponent(buildInfo.region)}`),
-          api(`/api/deploy/logs?buildId=${encodeURIComponent(buildInfo.buildId)}&profile=${encodeURIComponent(profile)}&region=${encodeURIComponent(buildInfo.region)}${buildInfo.nextToken ? `&nextToken=${encodeURIComponent(buildInfo.nextToken)}` : ''}`),
-        ]);
-        const newLogs = (logsRes.events ?? []).map((e: any) => e.message ?? '');
-        setBuildInfo((prev) => prev ? {
-          ...prev,
-          status: statusRes.status ?? prev.status,
-          logs: [...prev.logs, ...newLogs],
-          nextToken: logsRes.nextToken ?? prev.nextToken,
-        } : null);
-        if (statusRes.status === 'SUCCEEDED') {
-          showToast('Build succeeded!');
-          scan();
-          if (buildInfo.mode === 'destroy') {
-            post('/api/deploy/cleanup', { tenant: buildInfo.tenant, profile, region: buildInfo.region });
-          }
-        } else if (statusRes.status === 'FAILED') {
-          showToast('Build failed', false);
+    if (!buildInfo || !buildRunning) return;
+    const { buildId, region, mode, tenant } = buildInfo;
+    const query = `buildId=${encodeURIComponent(buildId)}&profile=${encodeURIComponent(profile)}&region=${encodeURIComponent(region)}`;
+    const get = async (path: string) => {
+      const r = await api(path);
+      if (r?.error) throw new Error(r.error);
+      return r;
+    };
+    const update = (patch: (prev: BuildInfo) => Partial<BuildInfo>) =>
+      setBuildInfo((prev) => (prev && prev.buildId === buildId ? { ...prev, ...patch(prev) } : prev));
+    return pollBuild({
+      status: () => get(`/api/deploy/status?${query}`),
+      logs: (token) => get(`/api/deploy/logs?${query}${token ? `&nextToken=${encodeURIComponent(token)}` : ''}`),
+    }, buildInfo.nextToken, {
+      onLogs: (lines, nextToken) => update((prev) => ({ logs: [...prev.logs, ...lines], nextToken })),
+      onDone: (status) => {
+        update(() => ({ status }));
+        if (status !== 'SUCCEEDED') { showToast(`Build ${status.toLowerCase()}`, false); return; }
+        showToast('Build succeeded!');
+        scan();
+        if (mode === 'destroy') {
+          post('/api/deploy/cleanup', { tenant, profile, region })
+            .then((r) => {
+              if (!r?.ok || r.errors?.length) showToast(`Cleanup after destroy did not finish: ${r?.error ?? (r?.errors ?? []).join('; ')}`, false);
+            })
+            .catch((e) => showToast(`Cleanup after destroy failed: ${e.message}`, false));
         }
-      } catch { /* retry next interval */ }
-    }, 3000);
-    return () => clearInterval(interval);
-  }, [buildInfo?.buildId, buildInfo?.status, buildInfo?.nextToken, profile]);
+      },
+    });
+  }, [buildInfo?.buildId, buildRunning, profile]);
 
   // Auto-scroll logs
   useEffect(() => { logEndRef.current?.scrollIntoView({ behavior: 'smooth' }); }, [buildInfo?.logs.length]);
@@ -402,8 +413,9 @@ export function App() {
           </div>
           <div className="flex items-center gap-2">
             {profile && (
-              <button onClick={() => openDeploy('new')}
-                className="px-3 py-1.5 bg-green-600 text-white text-sm rounded-md hover:bg-green-700">
+              <button onClick={() => openDeploy('new')} disabled={buildRunning}
+                title={buildRunning ? 'Wait for the running build to finish' : undefined}
+                className="px-3 py-1.5 bg-green-600 text-white text-sm rounded-md hover:bg-green-700 disabled:opacity-50 disabled:cursor-not-allowed">
                 + Deploy New Tenant
               </button>
             )}
@@ -474,14 +486,16 @@ export function App() {
                           className="px-2.5 py-1 text-xs border border-gray-300 rounded hover:bg-gray-100">📊 DDB</button>
                         <button onClick={() => exportTenant(s)}
                           className="px-2.5 py-1 text-xs border border-gray-300 rounded hover:bg-gray-100">📤 Export</button>
-                        <button onClick={() => openDeploy('update', s)}
-                          className="px-2.5 py-1 text-xs border border-blue-300 text-blue-700 rounded hover:bg-blue-50">🔄 Update</button>
+                        <button onClick={() => openDeploy('update', s)} disabled={buildRunning}
+                          title={buildRunning ? 'Wait for the running build to finish' : undefined}
+                          className="px-2.5 py-1 text-xs border border-blue-300 text-blue-700 rounded hover:bg-blue-50 disabled:opacity-50 disabled:cursor-not-allowed">🔄 Update</button>
                         <button onClick={() => invokeCrawler(s)} disabled={testingStack === s.stackName + s.region}
                           className="px-2.5 py-1 text-xs border border-green-300 text-green-700 rounded hover:bg-green-50 disabled:opacity-50">
                           {testingStack === s.stackName + s.region ? '⏳' : '▶️'} Test
                         </button>
-                        <button onClick={() => openDeploy('destroy', s)}
-                          className="px-2.5 py-1 text-xs border border-red-300 text-red-700 rounded hover:bg-red-50">🗑️ Destroy</button>
+                        <button onClick={() => openDeploy('destroy', s)} disabled={buildRunning}
+                          title={buildRunning ? 'Wait for the running build to finish' : undefined}
+                          className="px-2.5 py-1 text-xs border border-red-300 text-red-700 rounded hover:bg-red-50 disabled:opacity-50 disabled:cursor-not-allowed">🗑️ Destroy</button>
                       </div>
                     </div>
                     {expanded === s.stackName + s.region && (
@@ -898,7 +912,7 @@ export function App() {
             </div>
             <div className="px-6 py-4 border-t border-gray-200 flex justify-end gap-3 shrink-0">
               <button onClick={() => setDeployMode(null)} className="px-4 py-2 text-sm border border-gray-300 rounded-md hover:bg-gray-50">Cancel</button>
-              <button onClick={submitDeploy} disabled={deploying || (deployMode === 'new' && !deployForm.skipSsm && !deployForm.webhookUrl && !configJson.trim()) || (deployMode === 'new' && deployForm.skipSsm && !deployForm.ssmParamName) || (deployMode === 'destroy' && destroyConfirm !== (deployTarget?.tenant === '(default)' ? 'default' : deployTarget?.tenant))}
+              <button onClick={submitDeploy} disabled={deploying || buildRunning || (deployMode === 'new' && !deployForm.skipSsm && !deployForm.webhookUrl && !configJson.trim()) || (deployMode === 'new' && deployForm.skipSsm && !deployForm.ssmParamName) || (deployMode === 'destroy' && destroyConfirm !== (deployTarget?.tenant === '(default)' ? 'default' : deployTarget?.tenant))}
                 className={`px-4 py-2 text-sm text-white rounded-md disabled:opacity-50 disabled:cursor-not-allowed ${deployMode === 'destroy' ? 'bg-red-600 hover:bg-red-700' : 'bg-blue-600 hover:bg-blue-700'}`}>
                 {deploying ? '⏳ Starting...' : deployMode === 'destroy' ? '🗑️ Destroy' : deployMode === 'update' ? '🔄 Update' : '🚀 Deploy'}
               </button>
