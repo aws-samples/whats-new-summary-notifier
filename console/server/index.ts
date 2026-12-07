@@ -50,6 +50,7 @@ import {
   type BucketLocationConstraint,
 } from '@aws-sdk/client-s3';
 import { execSync } from 'child_process';
+import { crawlerFailure, type InvokeResult } from './crawlerResult';
 import { CODEBUILD_IMAGE, ensureCodeBuildProject as ensureProject } from './codebuild';
 import { alarmsFromTemplate, type AlarmSettings } from './alarms';
 
@@ -711,15 +712,21 @@ app.post('/api/invoke-crawler', async (req, res) => {
     const entries = Object.entries(notifiers);
     if (entries.length === 0) return res.status(400).json({ error: 'No notifiers config found in stack' });
     // Invoke crawler once per notifier (same payload as EventBridge)
-    const results: any[] = [];
+    const results: InvokeResult[] = [];
     for (const [notifierName, notifier] of entries) {
       const r = await lambda.send(new InvokeCommand({
         FunctionName: crawler.PhysicalResourceId,
         InvocationType: 'RequestResponse',
         Payload: new TextEncoder().encode(JSON.stringify({ notifierName, notifier })),
       }));
-      results.push({ notifierName, statusCode: r.StatusCode, payload: r.Payload ? new TextDecoder().decode(r.Payload) : '' });
+      results.push({
+        notifierName, statusCode: r.StatusCode, functionError: r.FunctionError,
+        payload: r.Payload ? new TextDecoder().decode(r.Payload) : '',
+      });
     }
+    // A crawler exception still returns StatusCode 200, so report FunctionError as a failure
+    const failure = crawlerFailure(results);
+    if (failure) return res.status(502).json({ error: failure, functionName: crawler.PhysicalResourceId, results });
     res.json({ functionName: crawler.PhysicalResourceId, results });
   } catch (e: any) {
     res.status(500).json({ error: e.message });

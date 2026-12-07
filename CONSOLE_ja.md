@@ -79,7 +79,7 @@ npm run dev:console
 
 ### 7. テスト（クローラー実行）
 
-スタック行の **▶️ Test** をクリックすると、RSS クローラー Lambda を手動実行します。ブラウザの確認ダイアログが表示されます。クローラーは EventBridge と同じペイロードで各 Notifier ごとに呼び出され、RSS 取得 → DynamoDB 書き込み → Bedrock 要約 → Webhook 通知のフルパイプラインが実行されます。
+スタック行の **▶️ Test** をクリックすると、RSS クローラー Lambda を手動実行します。ブラウザの確認ダイアログが表示されます。クローラーは EventBridge と同じペイロードで各 Notifier ごとに呼び出され、RSS 取得 → DynamoDB 書き込み → Bedrock 要約 → Webhook 通知のフルパイプラインが実行されます。クローラーがある Notifier でエラーを出すと（読めないフィードがあるときなど）、Test は失敗としてエラーメッセージを表示します。
 
 ### 8. DynamoDB プレビュー
 
