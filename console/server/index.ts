@@ -40,7 +40,15 @@ import {
   DeleteRoleCommand,
 } from '@aws-sdk/client-iam';
 import { CloudWatchLogsClient, GetLogEventsCommand } from '@aws-sdk/client-cloudwatch-logs';
-import { BedrockClient, ListFoundationModelsCommand, ListInferenceProfilesCommand } from '@aws-sdk/client-bedrock';
+import {
+  BedrockClient,
+  ListFoundationModelsCommand,
+  ListInferenceProfilesCommand,
+  GetFoundationModelAvailabilityCommand,
+  ListFoundationModelAgreementOffersCommand,
+  CreateFoundationModelAgreementCommand,
+} from '@aws-sdk/client-bedrock';
+import { BedrockRuntimeClient, ConverseCommand } from '@aws-sdk/client-bedrock-runtime';
 import {
   S3Client,
   CreateBucketCommand,
@@ -59,23 +67,15 @@ import {
   GuardError, assertNoRunningBuild, cleanupTenant, contextParameterNames, findRunningBuild,
   isAlreadyGone, isMissingStackError, webhookParameterNames, type BuildLookup,
 } from './tenantGuard';
-
-const API_PORT = 3456;
-const UI_PORT = 5173;
-const LOCAL_HOSTS = new Set(
-  ['localhost', '127.0.0.1'].flatMap((h) => [`${h}:${API_PORT}`, `${h}:${UI_PORT}`])
-);
-const LOCAL_ORIGINS = new Set([`http://localhost:${UI_PORT}`, `http://127.0.0.1:${UI_PORT}`]);
+import { API_PORT, UI_PORT, jsonOnly, localOnly } from './localOnly';
+import {
+  assertModelsEnabled, checkHandler, enableHandler, modelsToCheck,
+  type ModelAccessApi, type ModelAccessDeps,
+} from './modelAccess';
 
 const app = express();
-// Serve only the local UI: reject other Host headers (DNS rebinding) and cross-site origins
-app.use((req, res, next) => {
-  const origin = req.headers.origin;
-  if (!LOCAL_HOSTS.has(req.headers.host ?? '') || (origin && !LOCAL_ORIGINS.has(origin))) {
-    return res.status(403).json({ error: 'Forbidden' });
-  }
-  next();
-});
+// Serve only the local UI: reject other Host headers (DNS rebinding) and cross-site requests
+app.use(localOnly);
 app.use(express.json());
 app.use(rateLimit({ windowMs: 60 * 1000, max: 120 }));
 
@@ -492,6 +492,79 @@ async function otherStacksParameterNames(cf: CloudFormationClient, lambda: Lambd
 
 const errorStatus = (e: unknown) => (e instanceof GuardError ? e.status : 500);
 
+// ─── Bedrock model access ───
+
+function modelAccessApi(credentials: ReturnType<typeof fromIni>, region: string): ModelAccessApi {
+  const bedrock = new BedrockClient({ region, credentials });
+  const runtime = new BedrockRuntimeClient({ region, credentials });
+  return {
+    availability: async (modelId) => {
+      const r = await bedrock.send(new GetFoundationModelAvailabilityCommand({ modelId }));
+      return {
+        agreement: r.agreementAvailability?.status,
+        errorMessage: r.agreementAvailability?.errorMessage,
+        authorization: r.authorizationStatus,
+        entitlement: r.entitlementAvailability,
+        region: r.regionAvailability,
+      };
+    },
+    converse: async (modelId) => {
+      await runtime.send(new ConverseCommand({
+        modelId,
+        messages: [{ role: 'user', content: [{ text: 'Reply with OK.' }] }],
+        inferenceConfig: { maxTokens: 16 },
+      }));
+    },
+    offers: async (modelId) => {
+      const r = await bedrock.send(new ListFoundationModelAgreementOffersCommand({ modelId, offerType: 'ALL' }));
+      return (r.offers ?? []).map((o) => ({ token: o.offerToken, licenseUrl: o.termDetails?.legalTerm?.url }));
+    },
+    createAgreement: async (modelId, offerToken) => {
+      await bedrock.send(new CreateFoundationModelAgreementCommand({ modelId, offerToken }));
+    },
+    sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
+  };
+}
+
+// modelRegion and modelIds in the cdk.json the console uploads with the source
+function cdkJsonModels(): { modelRegion?: unknown; modelIds?: unknown } {
+  try {
+    const ctx = JSON.parse(fs.readFileSync(path.join(PROJECT_ROOT, 'cdk.json'), 'utf-8')).context ?? {};
+    return { modelRegion: ctx.modelRegion, modelIds: ctx.modelIds };
+  } catch {
+    return {};
+  }
+}
+
+const modelAccessDeps: ModelAccessDeps = {
+  api: (profile, region) => modelAccessApi(fromIni({ profile }), region),
+  identity: async (profile) => {
+    const { Account, Arn } = await new STSClient({ credentials: fromIni({ profile }) }).send(new GetCallerIdentityCommand({}));
+    return { accountId: Account ?? '', arn: Arn ?? '' };
+  },
+  defaults: cdkJsonModels,
+  now: () => new Date(),
+};
+
+// Before a deploy creates anything: write the models into the context, so the models
+// checked are the models deployed, and stop when one of them cannot be called.
+async function checkDeployModels(credentials: ReturnType<typeof fromIni>, ctx: Record<string, any>, skip: boolean) {
+  const settings = modelsToCheck(ctx, cdkJsonModels());
+  ctx.modelRegion = settings.region;
+  ctx.modelIds = settings.modelIds;
+  if (!skip) await assertModelsEnabled(modelAccessApi(credentials, settings.region), settings);
+}
+
+app.post('/api/bedrock/model-access/check', jsonOnly, async (req, res) => {
+  const r = await checkHandler(modelAccessDeps, req.body);
+  res.status(r.status).json(r.body);
+});
+
+app.post('/api/bedrock/model-access/enable', jsonOnly, async (req, res) => {
+  const r = await enableHandler(modelAccessDeps, req.body);
+  res.status(r.status).json(r.body);
+});
+
 // ─── Deploy endpoints ───
 
 // Helper: upload source and get S3 location
@@ -506,7 +579,7 @@ async function prepareSource(credentials: ReturnType<typeof fromIni>, accountId:
 
 // New tenant deploy
 app.post('/api/deploy', async (req, res) => {
-  const { tenant = '', destination = 'slack', language = 'japanese', webhookUrl, profile = 'default', cdkContext, region: reqRegion, skipSsm, ssmParamName: customSsmName } = req.body;
+  const { tenant = '', destination = 'slack', language = 'japanese', webhookUrl, profile = 'default', cdkContext, region: reqRegion, skipSsm, ssmParamName: customSsmName, skipModelCheck } = req.body;
   if (!skipSsm && !webhookUrl) return res.status(400).json({ error: 'webhookUrl required (or check "Use existing SSM parameter")' });
   const credentials = fromIni({ profile });
   const { ssmParamName: defaultSsmName, cbProjectName, roleName } = deriveNames(tenant);
@@ -525,9 +598,11 @@ app.post('/api/deploy', async (req, res) => {
     const cb = new CodeBuildClient({ region: resolvedRegion, credentials });
     const ssm = new SSMClient({ region: resolvedRegion, credentials });
 
-    // 0. Stop before any change if a build of this tenant runs or a webhook parameter is missing
+    // 0. Stop before any change if a build of this tenant runs, a webhook parameter is
+    // missing, or a Bedrock model cannot be called
     await assertNoRunningBuild(buildLookup(cb), cbProjectName);
     await assertParametersExist(ssm, ctx, writeSsm ? ssmParamName : undefined);
+    await checkDeployModels(credentials, ctx, skipModelCheck === true);
 
     // 1. Check the source bucket owner and upload source first, so a stop here creates nothing else
     const { bucket, key, commitHash } = await prepareSource(credentials, Account!, resolvedRegion);
@@ -563,7 +638,7 @@ app.post('/api/deploy', async (req, res) => {
 
 // Update existing tenant
 app.post('/api/deploy/update', async (req, res) => {
-  const { tenant = '', destination = 'slack', language = 'japanese', webhookUrl, profile = 'default', region, cdkContext, skipSsm, ssmParamName: customSsmName } = req.body;
+  const { tenant = '', destination = 'slack', language = 'japanese', webhookUrl, profile = 'default', region, cdkContext, skipSsm, ssmParamName: customSsmName, skipModelCheck } = req.body;
   const credentials = fromIni({ profile });
   const { ssmParamName: defaultSsmName, cbProjectName, stackName } = deriveNames(tenant);
   const ssmParamName = customSsmName || defaultSsmName;
@@ -578,12 +653,13 @@ app.post('/api/deploy/update', async (req, res) => {
     const ssm = new SSMClient({ region: targetRegion, credentials });
 
     // Stop before any change if a build of this tenant runs, the stack is gone (an update
-    // would deploy it again), or a webhook parameter is missing
+    // would deploy it again), a webhook parameter is missing, or a Bedrock model cannot be called
     await assertNoRunningBuild(buildLookup(cb), cbProjectName);
     if (!(await stackExists(new CloudFormationClient({ region: targetRegion, credentials }), stackName))) {
       throw new GuardError(`Stack ${stackName} does not exist in ${targetRegion}. Scan again, or use Deploy New Tenant.`, 404);
     }
     await assertParametersExist(ssm, ctx, writeSsm ? ssmParamName : undefined);
+    await checkDeployModels(credentials, ctx, skipModelCheck === true);
 
     // Re-upload source first (checks the bucket owner), then update SSM and the project
     const sts = new STSClient({ credentials });
@@ -853,7 +929,7 @@ app.get('/api/bedrock/models', async (req, res) => {
   }
 });
 
-// Loopback only: the API uses your AWS credentials and has no authentication
+// Loopback only: the API uses your AWS credentials and has no authentication (see localOnly.ts)
 app.listen(API_PORT, '127.0.0.1', () =>
   console.log(`API server: http://127.0.0.1:${API_PORT}\nOpen http://localhost:${UI_PORT} in your browser`)
 );
