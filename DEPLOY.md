@@ -23,7 +23,71 @@ If you deployed with a connector URL before, it no longer works. Create a workfl
 #### For Google Chat (preview)
 Google Chat support is a preview and has not been tested against a real Google Chat space yet. Refer to [Google Chat incoming webhooks](https://developers.google.com/workspace/chat/quickstart/webhooks): register a webhook in the space (Apps & integrations > Add webhooks) and copy its URL. Your Google Workspace organization must allow incoming webhooks. Keep the URL secret; it contains a token.
 
-### 2. Deploy
+### 2. Enable the Bedrock models
+
+The default models (`modelIds` in `cdk.json`) are sold through AWS Marketplace. The first call to such a model in an AWS account subscribes the account to it, and the caller needs the `aws-marketplace:Subscribe`, `aws-marketplace:Unsubscribe` and `aws-marketplace:ViewSubscriptions` permissions. The account also needs a valid payment method for AWS Marketplace purchases. The notify Lambda's role does not have these permissions, so when a model is not enabled yet, its calls fail with `AccessDeniedException` (a few calls can succeed during the first 15 minutes, while the subscription is being set up) and the articles are not posted. Calling a model for the first time also accepts its license terms ([Serverless Third-Party Model License Agreements](https://aws.amazon.com/legal/bedrock/third-party-models/)). You pay only for what you use. See [Request access to models](https://docs.aws.amazon.com/bedrock/latest/userguide/model-access.html) for details.
+
+Before you deploy (with `deploy.sh`, the Management Console or `cdk deploy`), enable each model once with a user or role that has those permissions (for example, one with the `AmazonBedrockFullAccess` policy), in the Region set in `modelRegion` (default `us-east-1`), in one of these ways.
+
+- In the Amazon Bedrock console, choose **Model catalog**, choose the model, open it in the playground and send one message.
+- Or run these AWS CLI commands (version 2.27.42 or later). The list is the default `modelIds`; change it if you changed `modelIds`.
+
+  ```bash
+  for MODEL in anthropic.claude-sonnet-5-5 anthropic.claude-sonnet-5 anthropic.claude-haiku-5-5; do
+    TOKEN=$(aws bedrock list-foundation-model-agreement-offers --region us-east-1 \
+      --model-id "$MODEL" --query 'offers[0].offerToken' --output text)
+    aws bedrock create-foundation-model-agreement --region us-east-1 \
+      --model-id "$MODEL" --offer-token "$TOKEN"
+  done
+  for MODEL in anthropic.claude-sonnet-5-5 anthropic.claude-sonnet-5 anthropic.claude-haiku-5-5; do
+    aws bedrock get-foundation-model-availability --region us-east-1 \
+      --model-id "$MODEL" --query agreementAvailability.status --output text
+  done
+  ```
+
+  Run the second loop again until every status is `AVAILABLE` (it can take up to 15 minutes). These commands accept the public offer. If your organization has a private offer for a model, ask your administrator instead (see [For administrators](#for-administrators)).
+
+Use the model ID without the `global.` or `us.` prefix. Enable every model in `modelIds`, not only the first one, because the notify Lambda uses the others when a call fails for another reason, such as throttling. Also enable the models in each notifier's `filter.modelIds`: when they cannot be called, the `topics` check fails and every article is posted. Anthropic models earlier than Claude Opus 4.7 (for example, Claude Haiku 4.5) also need the first-time use form, submitted once from the model catalog. After a model is enabled, the notify Lambda can call it without Marketplace permissions.
+
+#### For administrators
+
+If your organization allows only administrators to subscribe to Marketplace products (for example, with a service control policy), the administrator does one of the following in the account and Region where the notifier runs.
+
+- Enable the models yourself as above.
+- Give the deployer's role the `AmazonBedrockFullAccess` policy, or a policy like this one for the CLI steps above. Its first statement is the same as in `AmazonBedrockFullAccess`: the role can subscribe to models sold through AWS Marketplace only through Amazon Bedrock. If a service control policy denies `aws-marketplace:Subscribe`, add the same role to its exception.
+
+  ```json
+  {
+    "Version": "2012-10-17",
+    "Statement": [
+      {
+        "Effect": "Allow",
+        "Action": [
+          "aws-marketplace:Subscribe",
+          "aws-marketplace:ViewSubscriptions",
+          "aws-marketplace:Unsubscribe"
+        ],
+        "Resource": "*",
+        "Condition": { "StringEquals": { "aws:CalledViaLast": "bedrock.amazonaws.com" } }
+      },
+      {
+        "Effect": "Allow",
+        "Action": [
+          "bedrock:GetFoundationModelAvailability",
+          "bedrock:ListFoundationModelAgreementOffers",
+          "bedrock:CreateFoundationModelAgreement"
+        ],
+        "Resource": "*"
+      }
+    ]
+  }
+  ```
+
+- Subscribe from the management account and share the subscription through AWS License Manager with the organization, an organizational unit or the account ([Manage model subscriptions across your organization](https://docs.aws.amazon.com/bedrock/latest/userguide/managed-entitlements.html)). A grant to a single account must be accepted and activated in that account before it can call the model.
+
+Subscriptions are per account: enable the models in every account where you deploy the notifier.
+
+### 3. Deploy
 
 Open [CloudShell](https://console.aws.amazon.com/cloudshell/home) and run:
 
@@ -189,7 +253,7 @@ Requests send a `whats-new-summary-notifier` User-Agent and go only to public `h
 ### When an article is not notified
 Some failures before the post may not happen again on a later attempt: Bedrock throttling or a 5xx error, a webhook that answers 429 or 5xx, a connection that cannot be made, or a timeout. For these, the notify Lambda fails, and Lambda retries the article up to 2 times. When the last attempt fails too, the item gets `summary_status` = `failed` and a `failure_reason` that starts with `retries exhausted:`. An article that has waited in the stream for more than 6 hours is not retried. The notify Lambda counts its attempts in the item's `notify_attempts`, and does nothing for a stream record whose item already has a `summary_status`, so a record delivered twice is not posted twice. Before the post, it saves the summary in the item's `pending` attribute; a retry posts that summary without fetching, checking or summarizing the article again, and the `completed` write removes `pending`. The Management Console does not show `pending`.
 
-Any other failure (no text to summarize, a webhook 4xx, no access to the model) is written to the DynamoDB item as `summary_status` = `failed` with a `failure_reason`, and the article is not retried. When the webhook request was sent but no answer came back within 10 seconds, the article is also marked `failed`, because it may already have been posted. When a `failed` or `filtered` status cannot be written to DynamoDB, the notify Lambda fails, so the article is retried rather than left without a status. The notify Lambda starts a post only with at least 45 seconds left before its timeout, and after the post it tries the `completed` write again while there is time. For the rare cases where an article is posted twice, see [Delivery is at least once](#delivery-is-at-least-once).
+Any other failure (no text to summarize, a webhook 4xx, no access to the model) is written to the DynamoDB item as `summary_status` = `failed` with a `failure_reason`, and the article is not retried. A `failure_reason` with `AccessDeniedException` that mentions AWS Marketplace means the model is not enabled in the account; see [Enable the Bedrock models](#2-enable-the-bedrock-models). When the webhook request was sent but no answer came back within 10 seconds, the article is also marked `failed`, because it may already have been posted. When a `failed` or `filtered` status cannot be written to DynamoDB, the notify Lambda fails, so the article is retried rather than left without a status. The notify Lambda starts a post only with at least 45 seconds left before its timeout, and after the post it tries the `completed` write again while there is time. For the rare cases where an article is posted twice, see [Delivery is at least once](#delivery-is-at-least-once).
 
 When the retries do not help, Lambda sends a message about the failed stream record (not the article itself) to the SQS queue whose name contains `NotifyFailureQueue`, which keeps messages for 14 days. The stack creates two CloudWatch alarms: one when that queue has a message, and one when the notify Lambda is more than 30 minutes behind the stream (`IteratorAge`). They have no actions unless you set `alarms` (see "Alarm notifications"). To find articles that were not posted, look for items whose `summary_status` is `failed`, or is not set on an item without a `filter_result` (for example, a record older than 6 hours).
 

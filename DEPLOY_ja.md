@@ -23,7 +23,71 @@ Microsoft は 2026 年 5 月に Teams の Office 365 コネクタ（コネクタ
 #### Google Chat の場合（preview）
 Google Chat への通知は preview の機能で、実際の Google Chat スペースでの動作はまだ確認していません。[Google Chat の受信 Webhook のドキュメント](https://developers.google.com/workspace/chat/quickstart/webhooks)を参考に、スペースで Webhook を登録し（アプリと統合 > Webhook を追加）、URL をコピーしてください。Google Workspace の組織で受信 Webhook が許可されている必要があります。URL にはトークンが含まれるので共有しないでください。
 
-### 2. デプロイ
+### 2. Bedrock のモデルを有効にする
+
+既定のモデル（`cdk.json` の `modelIds`）は AWS Marketplace 経由で提供されています。このようなモデルを AWS アカウントで初めて呼ぶと、アカウントがそのモデルを購読します。呼ぶ人には `aws-marketplace:Subscribe`、`aws-marketplace:Unsubscribe`、`aws-marketplace:ViewSubscriptions` の権限が要り、アカウントには AWS Marketplace の購入に使える支払い方法が要ります。通知 Lambda のロールにはこれらの権限がないので、まだ有効でないモデルの呼び出しは `AccessDeniedException` で失敗し（購読の準備をしている最初の 15 分ほどは成功することがあります）、記事は投稿されません。初めて呼ぶと、そのモデルの利用規約（[Serverless Third-Party Model License Agreements](https://aws.amazon.com/legal/bedrock/third-party-models/)）にも同意したことになります。料金は使った分だけです。詳しくは [Request access to models](https://docs.aws.amazon.com/bedrock/latest/userguide/model-access.html) を参照してください。
+
+デプロイ（`deploy.sh`、Management Console、`cdk deploy` のどれでも）の前に、これらの権限を持つユーザーかロール（例 `AmazonBedrockFullAccess` を付けたもの）で、`modelRegion`（既定 `us-east-1`）の Region で、次のどちらかの方法で各モデルを一度有効にしてください。
+
+- Amazon Bedrock のコンソールで **Model catalog** からモデルを選び、プレイグラウンドで 1 回メッセージを送る。
+- または AWS CLI（2.27.42 以降）で次を実行する。一覧は既定の `modelIds` なので、`modelIds` を変えた場合は合わせて変えてください。
+
+  ```bash
+  for MODEL in anthropic.claude-sonnet-5-5 anthropic.claude-sonnet-5 anthropic.claude-haiku-5-5; do
+    TOKEN=$(aws bedrock list-foundation-model-agreement-offers --region us-east-1 \
+      --model-id "$MODEL" --query 'offers[0].offerToken' --output text)
+    aws bedrock create-foundation-model-agreement --region us-east-1 \
+      --model-id "$MODEL" --offer-token "$TOKEN"
+  done
+  for MODEL in anthropic.claude-sonnet-5-5 anthropic.claude-sonnet-5 anthropic.claude-haiku-5-5; do
+    aws bedrock get-foundation-model-availability --region us-east-1 \
+      --model-id "$MODEL" --query agreementAvailability.status --output text
+  done
+  ```
+
+  すべての状態が `AVAILABLE` になるまで、2 つ目のループを繰り返します（最大 15 分ほどかかります）。このコマンドは公開オファーに同意します。組織がモデルのプライベートオファーを持っている場合は、このコマンドを使わずに管理者に頼んでください（[管理者の方へ](#管理者の方へ)）。
+
+モデル ID は `global.` や `us.` を外したものを使います。`modelIds` の先頭だけでなく全部のモデルを有効にしてください。スロットリングなどほかの理由で呼び出しが失敗したとき、通知 Lambda は次のモデルを使います。各 notifier の `filter.modelIds` のモデルも有効にしてください。呼べないと `topics` の判定が失敗し、すべての記事が通知されます。Claude Opus 4.7 より前の Anthropic のモデル（例 Claude Haiku 4.5）は、Model catalog から初回利用のフォーム（First Time Use）を一度出す必要もあります。一度有効にすれば、通知 Lambda は Marketplace の権限なしでそのモデルを呼べます。
+
+#### 管理者の方へ
+
+組織で Marketplace の購読を管理者だけに許している場合（サービスコントロールポリシーなど）は、通知を動かすアカウントと Region で、次のどれかを行ってください。
+
+- 上の手順で、管理者がモデルを有効にする。
+- デプロイする人のロールに `AmazonBedrockFullAccess` を付けるか、上の CLI の手順のために次のようなポリシーを付ける。1 つ目の文は `AmazonBedrockFullAccess` と同じで、AWS Marketplace で提供されるモデルを Amazon Bedrock 経由でだけ購読できます。サービスコントロールポリシーで `aws-marketplace:Subscribe` を拒否している場合は、その例外にも同じロールを加えてください。
+
+  ```json
+  {
+    "Version": "2012-10-17",
+    "Statement": [
+      {
+        "Effect": "Allow",
+        "Action": [
+          "aws-marketplace:Subscribe",
+          "aws-marketplace:ViewSubscriptions",
+          "aws-marketplace:Unsubscribe"
+        ],
+        "Resource": "*",
+        "Condition": { "StringEquals": { "aws:CalledViaLast": "bedrock.amazonaws.com" } }
+      },
+      {
+        "Effect": "Allow",
+        "Action": [
+          "bedrock:GetFoundationModelAvailability",
+          "bedrock:ListFoundationModelAgreementOffers",
+          "bedrock:CreateFoundationModelAgreement"
+        ],
+        "Resource": "*"
+      }
+    ]
+  }
+  ```
+
+- 管理アカウントで購読し、AWS License Manager で組織、組織単位（OU）、またはこのアカウントに配る（[Manage model subscriptions across your organization](https://docs.aws.amazon.com/bedrock/latest/userguide/managed-entitlements.html)）。アカウントを指定して配った場合は、そのアカウントで grant を受け入れて有効にするまで、モデルを呼べません。
+
+購読はアカウントごとです。通知をデプロイするすべてのアカウントで有効にしてください。
+
+### 3. デプロイ
 
 [CloudShell](https://console.aws.amazon.com/cloudshell/home) を開き、以下を実行します:
 
@@ -188,7 +252,7 @@ cdk deploy
 ### 通知できなかったとき
 投稿の前の失敗のうち、次の回には起きないかもしれないもの（Bedrock のスロットリングや 5xx エラー、Webhook が 429 や 5xx を返す、接続できない、タイムアウト）では、通知 Lambda はエラーで終わり、Lambda がその記事を 2 回まで再試行します。最後の試行でも失敗したときは、項目に `summary_status` = `failed` と、`retries exhausted:` で始まる `failure_reason` を書きます。ストリームで 6 時間を超えて待った記事は再試行しません。通知 Lambda は試行の回数を項目の `notify_attempts` に数え、項目にすでに `summary_status` がある記録では何もしないので、同じ記録が 2 回届いても 2 回投稿しません。投稿の前に要約を項目の `pending` 属性に保存し、再試行ではその要約を使って、記事の取得・判定・要約をやり直さずに投稿します。`completed` を書くときに `pending` は消えます。Management Console は `pending` を表示しません。
 
-それ以外の失敗（要約する文が無い、Webhook の 4xx、モデルを使う権限が無い）は、DynamoDB の項目に `summary_status` = `failed` と `failure_reason` を書き、再試行しません。Webhook に要求を送ったのに 10 秒以内に答えが返らなかったときも、すでに投稿されているかもしれないので `failed` にします。`failed` や `filtered` を DynamoDB に書けなかったときは、通知 Lambda はエラーで終わり、状態が残らないままにせずに記事を再試行します。通知 Lambda はタイムアウトまで 45 秒以上残っているときだけ投稿を始め、投稿のあとは時間が残っていれば `completed` の書き込みをやり直します。まれに同じ記事を 2 回投稿する場合は、[配信は少なくとも 1 回](#配信は少なくとも-1-回)を参照してください。
+それ以外の失敗（要約する文が無い、Webhook の 4xx、モデルを使う権限が無い）は、DynamoDB の項目に `summary_status` = `failed` と `failure_reason` を書き、再試行しません。`failure_reason` に `AccessDeniedException` があり AWS Marketplace に触れているときは、そのモデルがアカウントで有効になっていません（[Bedrock のモデルを有効にする](#2-bedrock-のモデルを有効にする)）。Webhook に要求を送ったのに 10 秒以内に答えが返らなかったときも、すでに投稿されているかもしれないので `failed` にします。`failed` や `filtered` を DynamoDB に書けなかったときは、通知 Lambda はエラーで終わり、状態が残らないままにせずに記事を再試行します。通知 Lambda はタイムアウトまで 45 秒以上残っているときだけ投稿を始め、投稿のあとは時間が残っていれば `completed` の書き込みをやり直します。まれに同じ記事を 2 回投稿する場合は、[配信は少なくとも 1 回](#配信は少なくとも-1-回)を参照してください。
 
 再試行しても失敗したときは、失敗したストリームの記録についてのメッセージ（記事そのものは含まない）を名前に `NotifyFailureQueue` を含む SQS キューに送ります。キューはメッセージを 14 日間保持します。スタックは CloudWatch アラームを 2 つ作ります。1 つはこのキューにメッセージがあるとき、もう 1 つは通知 Lambda がストリームから 30 分を超えて遅れたとき（`IteratorAge`）に鳴ります。`alarms` を設定しない限り、アラームにアクションはありません（「アラームの通知」を参照）。投稿されなかった記事は、`summary_status` が `failed` の項目と、`filter_result` の無い項目のうち `summary_status` が無いもの（6 時間を超えた記録など）です。
 
