@@ -70,7 +70,7 @@ Click **🔄 Update** on a stack row. The modal pre-fills with the current confi
 
 ### 5. Destroy Tenant
 
-Click **🗑️ Destroy** on a stack row. A confirmation dialog requires you to type the tenant name exactly. After the destroy build succeeds, the CodeBuild project, IAM role, and SSM parameter are automatically cleaned up. The cleanup deletes nothing while a build of the tenant runs or its stack exists, and keeps the SSM parameter if another stack in the Region reads it. The stack's DynamoDB table and log groups, the CodeBuild log group and CDKToolkit stay; see [What remains after destroy](DEPLOY.md#what-remains-after-destroy).
+Click **🗑 Destroy** on a stack row. A confirmation dialog requires you to type the tenant name exactly. After the destroy build succeeds, the CodeBuild project, IAM role, and SSM parameter are automatically cleaned up. The cleanup deletes nothing while a build of the tenant runs or its stack exists, and keeps the SSM parameter if another stack in the Region reads it. The stack's DynamoDB table and log groups, the CodeBuild log group, CDKToolkit and the console's [source bucket](#source-bucket) stay; see [What remains after destroy](DEPLOY.md#what-remains-after-destroy).
 
 ### 6. Build Console
 
@@ -79,7 +79,8 @@ When a deploy/update/destroy is triggered, a build console panel appears at the 
 - Status badge: 🔵 IN_PROGRESS / 🟢 SUCCEEDED / 🔴 FAILED
 - **Minimizable** — click the header bar or ▼/▲ button
 - **Persistent** — build state is saved to localStorage and survives page refresh
-- On success: stack list auto-refreshes; on destroy success: resources are cleaned up
+- On success: stack list auto-refreshes; on destroy success: resources are cleaned up, and a failed cleanup is shown as an error
+- One build at a time: while a build runs, **Deploy New Tenant**, **Update**, and **Destroy** are disabled
 
 ### 7. Test (Invoke Crawler)
 
