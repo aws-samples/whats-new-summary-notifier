@@ -36,6 +36,10 @@ CONFIG_FILE=""
 ALARM_EMAIL=""
 ALARM_TOPIC_ARN=""
 NO_NEW_ENTRIES_DAYS=""
+MODEL_IDS_ARG=""
+ACCEPT_MODEL_TERMS=false
+CHECK_MODELS_ONLY=false
+SKIP_MODEL_CHECK=false
 
 # Defined before the argument loop below: -h calls it there.
 usage() {
@@ -57,9 +61,24 @@ Options:
                         Also alarm when no new article arrives for N days (1-7)
                         Pass the same alarm options on every update: a deploy
                         without them removes the alarm notifications
+  --model-ids ID,ID,... Models to summarize with (default: modelIds in cdk.json).
+                        The checked list is the one deployed
+  --accept-model-terms  Enable the models that are not enabled yet and accept
+                        their license terms without asking
+  --check-models-only   Check the models and stop: no subscription, no deploy
+  --skip-model-check    Deploy without checking the models
   --destroy             Destroy the stack instead of deploying
   --non-interactive     Skip interactive prompts
   -h, --help            Show this help
+
+Before it creates anything, deploy.sh calls each model once with your
+credentials (a short request, billed at the model's normal rate). A first call
+to a model that this account has not used yet subscribes the account to it and
+accepts its license terms, as a first call from the Amazon Bedrock console does.
+
+Exit codes: 0 done, 1 other failure, 3 models need your consent,
+4 models cannot be enabled with your credentials (a request for your
+administrator is written), 5 AWS CLI older than 2.27.42
 EOF
 }
 
@@ -77,6 +96,10 @@ while [[ $# -gt 0 ]]; do
     --alarm-email)    ALARM_EMAIL="$2"; shift 2 ;;
     --alarm-topic-arn) ALARM_TOPIC_ARN="$2"; shift 2 ;;
     --no-new-entries-days) NO_NEW_ENTRIES_DAYS="$2"; shift 2 ;;
+    --model-ids)      MODEL_IDS_ARG="$2"; shift 2 ;;
+    --accept-model-terms) ACCEPT_MODEL_TERMS=true; shift ;;
+    --check-models-only) CHECK_MODELS_ONLY=true; shift ;;
+    --skip-model-check) SKIP_MODEL_CHECK=true; shift ;;
     --destroy)        DESTROY=true; shift ;;
     --non-interactive) NON_INTERACTIVE=true; shift ;;
     -h|--help)        usage; exit 0 ;;
@@ -112,7 +135,7 @@ if [[ -n "$CONFIG_FILE" && -f "$CONFIG_FILE" ]]; then
   TENANT="${TENANT:-$(python3 -c "import json; d=json.load(open('$CONFIG_FILE')); print(d.get('tenant',''))")}"
 fi
 
-if [[ "$NON_INTERACTIVE" == false && "$DESTROY" == false ]]; then
+if [[ "$NON_INTERACTIVE" == false && "$DESTROY" == false && "$CHECK_MODELS_ONLY" == false ]]; then
   echo "============================================"
   echo " Whats New Summary Notifier - Deploy Setup"
   echo "============================================"
@@ -177,6 +200,36 @@ case "$DESTINATION" in
   *) echo "Unknown destination: $DESTINATION (use slack, teams or googlechat)"; exit 1 ;;
 esac
 
+if [[ "$CHECK_MODELS_ONLY" == true && ( "$SKIP_MODEL_CHECK" == true || "$DESTROY" == true ) ]]; then
+  echo "--check-models-only cannot be used with --skip-model-check or --destroy"; exit 1
+fi
+
+# The models to deploy: --model-ids, or modelIds in the cdk.json next to this script.
+# They are passed to the build (CDK_CONTEXT_JSON below), so the models checked here are
+# the models deployed even when the cdk.json that CodeBuild clones from GitHub differs.
+if [[ "$DESTROY" == false ]]; then
+  MODEL_SETTINGS=$(MODEL_IDS_ARG="$MODEL_IDS_ARG" CDK_JSON="$(dirname "$0")/cdk.json" python3 -c '
+import json, os, re, sys
+arg, path = os.environ["MODEL_IDS_ARG"], os.environ["CDK_JSON"]
+try:
+    ctx = json.load(open(path)).get("context", {})
+except (OSError, ValueError) as e:
+    if not arg:
+        sys.exit("Cannot read modelIds from %s (%s). Pass --model-ids." % (path, e))
+    ctx = {}
+ids = [i.strip() for i in arg.split(",") if i.strip()] if arg else ctx.get("modelIds")
+if not isinstance(ids, list) or not ids or not all(isinstance(i, str) for i in ids):
+    sys.exit("modelIds must be a non-empty list of model IDs (from --model-ids or %s)" % path)
+for i in ids:
+    if not re.fullmatch(r"[A-Za-z0-9._:/-]+", i):
+        sys.exit("Not a model ID: %s" % i)
+print(ctx.get("modelRegion") or "us-east-1")
+print(",".join(ids))
+') || exit 1
+  MODEL_REGION=$(sed -n 1p <<< "$MODEL_SETTINGS")
+  MODEL_IDS=$(sed -n 2p <<< "$MODEL_SETTINGS")
+fi
+
 #-----------------------------------------------------------------------------
 # Derived values
 #-----------------------------------------------------------------------------
@@ -195,7 +248,8 @@ case "$LANGUAGE" in
   *)        SUMMARIZER_NAME="AwsSolutionsArchitectJapanese" ;;
 esac
 
-ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+CALLER_IDENTITY=$(aws sts get-caller-identity --query '[Account,Arn]' --output text)
+read -r ACCOUNT_ID CALLER_ARN <<< "$CALLER_IDENTITY"
 
 #-----------------------------------------------------------------------------
 # Destroy mode
@@ -291,6 +345,322 @@ EOBS
 
   echo "Done."
   exit 0
+fi
+
+NOTIFIERS_JSON=$(cat <<EOJSON
+{
+  "AwsWhatsNew": {
+    "destination": "$DESTINATION",
+    "summarizerName": "$SUMMARIZER_NAME",
+    "webhookUrlParameterName": "$SSM_PARAM_NAME",
+    "rssUrl": {"What's new": "https://aws.amazon.com/about-aws/whats-new/recent/feed/"}
+  }
+}
+EOJSON
+)
+
+#-----------------------------------------------------------------------------
+# Check the Bedrock models before anything is created
+#-----------------------------------------------------------------------------
+# Each model is called once with the deployer's credentials: a model sold through
+# AWS Marketplace that is not enabled yet fails only when it is called, and the notify
+# Lambda's role cannot enable it. GetFoundationModelAvailability is only a hint: it can
+# report AVAILABLE for a model the account has not subscribed to, so only a call that
+# succeeds counts as enabled. A model is enabled (an agreement with its public offer)
+# only with --accept-model-terms or the "accept" answer.
+
+# The models in modelIds and in each notifier's filter.modelIds (the topics check), once each
+CHECK_IDS=()
+while IFS= read -r id; do
+  if [[ -n "$id" ]]; then CHECK_IDS+=("$id"); fi
+done <<< "$(MODEL_IDS="$MODEL_IDS" python3 -c "
+import json, os
+ids = os.environ['MODEL_IDS'].split(',')
+for n in json.loads('''$NOTIFIERS_JSON''').values():
+    ids += (n.get('filter') or {}).get('modelIds') or []
+print('\n'.join(dict.fromkeys(ids)))
+")"
+
+# The foundation model ID behind a cross-Region inference profile ID
+base_model_id() {
+  case "$1" in
+    global.*|us.*|us-gov.*|eu.*|apac.*|jp.*|au.*|ca.*) echo "${1#*.}" ;;
+    *) echo "$1" ;;
+  esac
+}
+
+aws_error_code() {
+  sed -n 's/.*An error occurred (\([A-Za-z]*\)).*/\1/p' <<< "$1" | head -n 1
+}
+
+one_line() {
+  tr '\n' ' ' <<< "$1" | sed 's/^ *//' | cut -c 1-300
+}
+
+# Sets MODEL_RESULT (ok, not-enabled, denied, error, unchecked) and MODEL_DETAIL.
+# Throttling, 5xx and connection errors are retried; the others are final.
+call_model() {
+  local id="$1" attempt=1 out code
+  while true; do
+    if out=$(aws bedrock-runtime converse --region "$MODEL_REGION" --model-id "$id" \
+        --messages '[{"role":"user","content":[{"text":"Reply with OK."}]}]' \
+        --inference-config '{"maxTokens":16}' --query stopReason --output text 2>&1); then
+      MODEL_RESULT="ok"; MODEL_DETAIL=""; return
+    fi
+    code=$(aws_error_code "$out")
+    MODEL_DETAIL=$(one_line "$out")
+    case "$code" in
+      AccessDeniedException)
+        if grep -qi marketplace <<< "$out"; then MODEL_RESULT="not-enabled"; else MODEL_RESULT="denied"; fi
+        return ;;
+      ThrottlingException|ServiceUnavailableException|InternalServerException|ModelNotReadyException)
+        MODEL_RESULT="unchecked" ;;
+      "")
+        if grep -qiE 'could not connect|timed out|timeout|connection' <<< "$out"; then
+          MODEL_RESULT="unchecked"
+        else
+          MODEL_RESULT="error"; return
+        fi ;;
+      *) MODEL_RESULT="error"; return ;;
+    esac
+    if (( attempt >= 4 )); then return; fi
+    sleep $(( attempt * 5 ))
+    attempt=$(( attempt + 1 ))
+  done
+}
+
+# Sets MODEL_RESULT and MODEL_DETAIL for one model: the availability hint first, then a call
+probe_model() {
+  local id="$1" avail ag au en rg err
+  avail=$(aws bedrock get-foundation-model-availability --region "$MODEL_REGION" \
+    --model-id "$(base_model_id "$id")" \
+    --query '[agreementAvailability.status,authorizationStatus,entitlementAvailability,regionAvailability,agreementAvailability.errorMessage]' \
+    --output text 2>/dev/null || true)
+  read -r ag au en rg err <<< "$avail"
+  case "${ag:-}" in
+    NOT_AVAILABLE) MODEL_RESULT="not-enabled"; MODEL_DETAIL="availability: NOT_AVAILABLE"; return ;;
+    ERROR) MODEL_RESULT="denied"; MODEL_DETAIL="agreement error: ${err:-}"; return ;;
+    PENDING) MODEL_RESULT="denied"; MODEL_DETAIL="agreement is being set up (PENDING); try again later"; return ;;
+  esac
+  if [[ "${au:-}" == NOT_AUTHORIZED || "${en:-}" == NOT_AVAILABLE || "${rg:-}" == NOT_AVAILABLE ]]; then
+    MODEL_RESULT="denied"
+    MODEL_DETAIL="not available to this account or Region (authorization $au, entitlement $en, Region $rg)"
+    return
+  fi
+  call_model "$id"
+}
+
+result_label() {
+  case "$1" in
+    ok)          echo "enabled" ;;
+    not-enabled) echo "not enabled yet" ;;
+    denied)      echo "cannot be used: $2" ;;
+    error)       echo "error: $2" ;;
+    *)           echo "could not check: $2" ;;
+  esac
+}
+
+# Writes the request for an administrator and prints its path
+write_access_request() {
+  local file i base
+  file="model-access-request-${ACCOUNT_ID}-$(date -u +%Y%m%d).md"
+  {
+    echo "# Request to enable Amazon Bedrock models (Whats New Summary Notifier)"
+    echo ""
+    echo "Account: ${ACCOUNT_ID}    Model Region: ${MODEL_REGION}"
+    echo "Requested by: ${CALLER_ARN}"
+    echo "Created: $(date -u '+%Y-%m-%d %H:%M UTC')"
+    echo ""
+    echo "| Model ID (as configured) | Base model ID | Status |"
+    echo "|---|---|---|"
+    for i in "${!CHECK_IDS[@]}"; do
+      [[ "${RESULTS[$i]}" == ok ]] && continue
+      echo "| ${CHECK_IDS[$i]} | $(base_model_id "${CHECK_IDS[$i]}") | $(result_label "${RESULTS[$i]}" "${DETAILS[$i]}" | tr '|' '/') |"
+    done
+    echo ""
+    echo "License terms: https://aws.amazon.com/legal/bedrock/third-party-models/"
+    echo "Pricing: usage-based (https://aws.amazon.com/bedrock/pricing/). The subscription itself has no fee."
+    echo "Marketplace product IDs: see the model cards (https://docs.aws.amazon.com/bedrock/latest/userguide/model-cards.html)."
+    echo ""
+    echo "## What we ask (one of these)"
+    echo ""
+    echo "A. Enable the models with your own credentials in this account and Region:"
+    echo "   open each model in the Amazon Bedrock console playground and send one message, or run"
+    echo ""
+    echo '```bash'
+    for i in "${!CHECK_IDS[@]}"; do
+      [[ "${RESULTS[$i]}" == ok ]] && continue
+      base=$(base_model_id "${CHECK_IDS[$i]}")
+      echo "TOKEN=\$(aws bedrock list-foundation-model-agreement-offers --region ${MODEL_REGION} \\"
+      echo "  --model-id ${base} --offer-type ALL --query 'offers[0].offerToken' --output text)"
+      echo "aws bedrock create-foundation-model-agreement --region ${MODEL_REGION} --model-id ${base} --offer-token \"\$TOKEN\""
+      echo "aws bedrock-runtime converse --region ${MODEL_REGION} --model-id ${CHECK_IDS[$i]} \\"
+      echo "  --messages '[{\"role\":\"user\",\"content\":[{\"text\":\"Reply with OK.\"}]}]'"
+    done
+    echo '```'
+    echo ""
+    echo "B. Give the requester's role permission to subscribe through Amazon Bedrock"
+    echo "   (\"For administrators\" in DEPLOY.md), and add the role to the exception of any"
+    echo "   service control policy that denies aws-marketplace:Subscribe."
+    echo "C. Subscribe from the management account and share the subscription with this account"
+    echo "   through AWS License Manager (https://docs.aws.amazon.com/bedrock/latest/userguide/managed-entitlements.html)."
+    echo ""
+    echo "## After the models are enabled (requester)"
+    echo ""
+    echo "Run \`bash deploy.sh --check-models-only\` with the same options. When every model is"
+    echo "enabled, run the same command without --check-models-only to deploy."
+  } > "$file"
+  echo "$file"
+}
+
+print_denied() {
+  local i
+  for i in "${!CHECK_IDS[@]}"; do
+    if [[ "${RESULTS[$i]}" == denied ]]; then echo "  ${CHECK_IDS[$i]}: ${DETAILS[$i]}"; fi
+  done
+}
+
+stop_for_request() {
+  local file
+  file=$(write_access_request)
+  echo ""
+  echo "Wrote $file. Give it to your administrator; after the models are enabled, run"
+  echo "bash deploy.sh --check-models-only with the same options. Nothing was created."
+  exit "$1"
+}
+
+if [[ "$SKIP_MODEL_CHECK" == true ]]; then
+  echo ""
+  echo "Skipping the Bedrock model check (--skip-model-check)."
+else
+  echo ""
+  echo "Checking Bedrock model access in $MODEL_REGION (account $ACCOUNT_ID)..."
+  echo "  Each model is called once with a short request, billed at the model's normal rate."
+  RESULTS=(); DETAILS=()
+  for i in "${!CHECK_IDS[@]}"; do
+    probe_model "${CHECK_IDS[$i]}"
+    RESULTS[i]="$MODEL_RESULT"; DETAILS[i]="$MODEL_DETAIL"
+    printf '  %-42s %s\n' "${CHECK_IDS[$i]}" "$(result_label "$MODEL_RESULT" "$MODEL_DETAIL")"
+  done
+
+  results=" ${RESULTS[*]} "
+  if [[ "$results" == *" error "* || "$results" == *" unchecked "* ]]; then
+    echo ""
+    echo "Could not check every model. Fix the model IDs (--model-ids or modelIds in cdk.json)"
+    echo "or try again later; --skip-model-check deploys without the check. Nothing was created."
+    exit 1
+  fi
+  if [[ "$results" == *" denied "* ]]; then
+    echo ""
+    echo "Your credentials cannot use every model, and enabling the others would not be enough."
+    stop_for_request 4
+  fi
+
+  if [[ "$results" == *" not-enabled "* ]]; then
+    if [[ "$CHECK_MODELS_ONLY" == true ]]; then
+      echo ""
+      echo "Some models are not enabled yet. Run deploy.sh without --check-models-only and accept"
+      echo "their terms, or ask your administrator."
+      stop_for_request 3
+    fi
+
+    # The model access commands need AWS CLI 2.27.42 or later
+    CLI_VERSION=$(aws --version 2>&1 | sed -n 's|^aws-cli/\([0-9.]*\).*|\1|p')
+    if ! printf '%s\n%s\n' "2.27.42" "${CLI_VERSION:-0}" | sort -V -C; then
+      echo ""
+      echo "AWS CLI ${CLI_VERSION:-(unknown)} is older than 2.27.42, which enabling the models needs."
+      echo "Update it: https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html"
+      exit 5
+    fi
+
+    # One public offer per model. Several offers mean a private offer, which an
+    # administrator accepts: the public one would be billed at the public price.
+    TOKENS=(); TERMS=()
+    for i in "${!CHECK_IDS[@]}"; do
+      [[ "${RESULTS[$i]}" == not-enabled ]] || continue
+      if ! OFFERS=$(aws bedrock list-foundation-model-agreement-offers --region "$MODEL_REGION" \
+          --model-id "$(base_model_id "${CHECK_IDS[$i]}")" --offer-type ALL \
+          --query '[length(offers), offers[0].offerToken, offers[0].termDetails.legalTerm.url]' \
+          --output text 2>&1); then
+        RESULTS[i]="denied"; DETAILS[i]="cannot read its offers: $(one_line "$OFFERS")"
+        continue
+      fi
+      read -r OFFER_COUNT "TOKENS[i]" "TERMS[i]" <<< "$OFFERS"
+      if [[ "$OFFER_COUNT" != 1 ]]; then
+        RESULTS[i]="denied"; DETAILS[i]="$OFFER_COUNT offers (a private offer may exist)"
+      fi
+    done
+    if [[ " ${RESULTS[*]} " == *" denied "* ]]; then
+      echo ""
+      echo "Some models cannot be enabled here:"
+      print_denied
+      stop_for_request 4
+    fi
+
+    COUNT=0
+    echo ""
+    echo "These models are sold through AWS Marketplace. Enabling one subscribes this AWS"
+    echo "account to it and accepts the model's license terms (EULA). You pay only for what"
+    echo "you use (https://aws.amazon.com/bedrock/pricing/); the subscription has no fee."
+    for i in "${!CHECK_IDS[@]}"; do
+      [[ "${RESULTS[$i]}" == not-enabled ]] || continue
+      COUNT=$(( COUNT + 1 ))
+      echo "  ${CHECK_IDS[$i]}"
+      if [[ -n "${TERMS[$i]:-}" && "${TERMS[$i]}" != None ]]; then
+        echo "    License: ${TERMS[$i]} (valid for a few hours)"
+      fi
+    done
+    echo "  All third-party model licenses: https://aws.amazon.com/legal/bedrock/third-party-models/"
+    echo ""
+    if [[ "$ACCEPT_MODEL_TERMS" == true ]]; then
+      echo "Accepting the terms (--accept-model-terms)."
+    elif [[ "$NON_INTERACTIVE" == true ]]; then
+      echo "Not enabled: pass --accept-model-terms to accept these terms, or ask your administrator."
+      stop_for_request 3
+    else
+      echo "Accept only if you may agree to these terms for your organization."
+      read -rp "Type \"accept\" to enable $COUNT model(s), or press Enter to stop: " ANSWER || ANSWER=""
+      if [[ "$ANSWER" != accept ]]; then
+        echo "Not enabled."
+        stop_for_request 3
+      fi
+    fi
+
+    for i in "${!CHECK_IDS[@]}"; do
+      [[ "${RESULTS[$i]}" == not-enabled ]] || continue
+      printf '  Enabling %s ... ' "${CHECK_IDS[$i]}"
+      if ! OUT=$(aws bedrock create-foundation-model-agreement --region "$MODEL_REGION" \
+          --model-id "$(base_model_id "${CHECK_IDS[$i]}")" --offer-token "${TOKENS[$i]}" 2>&1); then
+        RESULTS[i]="denied"; DETAILS[i]="cannot enable it: $(one_line "$OUT")"
+        echo "failed"
+        continue
+      fi
+      # The agreement is set up in the background, and calls can be denied for about 2 minutes
+      for attempt in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18; do
+        call_model "${CHECK_IDS[$i]}"
+        [[ "$MODEL_RESULT" == not-enabled && "$attempt" -lt 18 ]] || break
+        sleep 10
+      done
+      if [[ "$MODEL_RESULT" == ok ]]; then
+        RESULTS[i]="ok"; echo "enabled (the call succeeded)"
+      else
+        RESULTS[i]="denied"; DETAILS[i]="enabled, but the call still fails: $MODEL_DETAIL"; echo "failed"
+      fi
+    done
+    echo "Accepted by $CALLER_ARN at $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    if [[ " ${RESULTS[*]} " == *" denied "* ]]; then
+      print_denied
+      stop_for_request 4
+    fi
+    echo "During the first 15 minutes a model can answer even when its subscription fails later."
+    echo "To confirm, run bash deploy.sh --check-models-only with the same options after 15 minutes."
+  fi
+
+  if [[ "$CHECK_MODELS_ONLY" == true ]]; then
+    echo ""
+    echo "Every model can be called."
+    exit 0
+  fi
 fi
 
 #-----------------------------------------------------------------------------
@@ -398,22 +768,12 @@ aws codebuild update-project \
 #-----------------------------------------------------------------------------
 # Build CDK context override JSON
 #-----------------------------------------------------------------------------
-NOTIFIERS_JSON=$(cat <<EOJSON
-{
-  "AwsWhatsNew": {
-    "destination": "$DESTINATION",
-    "summarizerName": "$SUMMARIZER_NAME",
-    "webhookUrlParameterName": "$SSM_PARAM_NAME",
-    "rssUrl": {"What's new": "https://aws.amazon.com/about-aws/whats-new/recent/feed/"}
-  }
-}
-EOJSON
-)
-
-CDK_CONTEXT_JSON=$(ALARM_EMAIL="$ALARM_EMAIL" ALARM_TOPIC_ARN="$ALARM_TOPIC_ARN" NO_NEW_ENTRIES_DAYS="$NO_NEW_ENTRIES_DAYS" python3 -c "
+CDK_CONTEXT_JSON=$(ALARM_EMAIL="$ALARM_EMAIL" ALARM_TOPIC_ARN="$ALARM_TOPIC_ARN" NO_NEW_ENTRIES_DAYS="$NO_NEW_ENTRIES_DAYS" MODEL_IDS="$MODEL_IDS" MODEL_REGION="$MODEL_REGION" python3 -c "
 import json, os
 ctx = {
-    'notifiers': json.loads('''$NOTIFIERS_JSON''')
+    'notifiers': json.loads('''$NOTIFIERS_JSON'''),
+    'modelIds': os.environ['MODEL_IDS'].split(','),
+    'modelRegion': os.environ['MODEL_REGION'],
 }
 alarms = {k: v for k, v in (('email', os.environ['ALARM_EMAIL']), ('topicArn', os.environ['ALARM_TOPIC_ARN'])) if v}
 if os.environ['NO_NEW_ENTRIES_DAYS']:
