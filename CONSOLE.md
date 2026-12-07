@@ -66,7 +66,7 @@ You can also:
 
 ### 4. Update Existing Tenant
 
-Click **🔄 Update** on a stack row. The modal pre-fills with the current configuration reconstructed from Lambda environment variables, and the alarm notifications read from the stack's CloudFormation template. Edit any field and deploy. Clearing the alarm notifications and deploying removes them. The update stops before any change if the stack no longer exists (scan again) or a webhook SSM parameter it reads is missing.
+Click **🔄 Update** on a stack row. The modal pre-fills with the current configuration reconstructed from Lambda environment variables, and the alarm notifications and the log format (`lambdaLogFormat`) read from the stack's CloudFormation template. Edit any field and deploy. Clearing the alarm notifications and deploying removes them. The update stops before any change if the stack no longer exists (scan again) or a webhook SSM parameter it reads is missing.
 
 ### 5. Destroy Tenant
 

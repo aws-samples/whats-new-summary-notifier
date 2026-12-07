@@ -54,6 +54,7 @@ import { execSync } from 'child_process';
 import { crawlerFailure, type InvokeResult } from './crawlerResult';
 import { CODEBUILD_IMAGE, ensureCodeBuildProject as ensureProject } from './codebuild';
 import { alarmsFromTemplate, type AlarmSettings } from './alarms';
+import { lambdaLogFormatFromTemplate } from './log-format';
 import {
   GuardError, assertNoRunningBuild, cleanupTenant, contextParameterNames, findRunningBuild,
   isAlreadyGone, isMissingStackError, webhookParameterNames, type BuildLookup,
@@ -194,9 +195,11 @@ app.get('/api/stacks', async (req, res) => {
           } catch { /* ignore */ }
 
           let alarms: AlarmSettings = {};
+          let lambdaLogFormat: string | undefined;
           try {
             const { TemplateBody } = await cf.send(new GetTemplateCommand({ StackName: s.StackName }));
             alarms = alarmsFromTemplate(TemplateBody);
+            lambdaLogFormat = lambdaLogFormatFromTemplate(TemplateBody);
           } catch { /* ignore */ }
 
           const tenant =
@@ -216,6 +219,7 @@ app.get('/api/stacks', async (req, res) => {
             tags: stack?.Tags ?? [],
             envVars,
             alarms,
+            lambdaLogFormat,
           });
         }
       } catch { /* skip */ }
