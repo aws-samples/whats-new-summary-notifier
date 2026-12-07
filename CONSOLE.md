@@ -84,7 +84,7 @@ When a deploy/update/destroy is triggered, a build console panel appears at the 
 
 ### 7. Test (Invoke Crawler)
 
-Click **▶️ Test** on a stack row to manually trigger the RSS crawler Lambda. A browser confirmation dialog appears first. The crawler is invoked once per notifier with the same payload as EventBridge, triggering the full pipeline: RSS fetch → DynamoDB write → Bedrock summarization → Webhook notification.
+Click **▶️ Test** on a stack row to manually trigger the RSS crawler Lambda. A browser confirmation dialog appears first. The crawler is invoked once per notifier with the same payload as EventBridge, triggering the full pipeline: RSS fetch → DynamoDB write → Bedrock summarization → Webhook notification. If the crawler raises an error for a notifier (for example, a feed that cannot be read), the Test shows it as failed with the error message.
 
 ### 8. DynamoDB Preview
 
