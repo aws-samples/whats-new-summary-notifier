@@ -812,6 +812,13 @@ class TestHandlerFailures:
         events, updates, error = self._run(monkeypatch, stored={"notify_attempts": 2, "summary_status": status})
         assert error is None and events == [] and updates == []
 
+    def test_a_duplicate_delivery_after_a_failed_completed_write_posts_again(self, monkeypatch):
+        # When every completed write failed, the item keeps pending and has no summary_status, so
+        # a second delivery of the same stream record posts the saved summary once more
+        events, _, error = self._run(monkeypatch, stored={"notify_attempts": 2, "pending": dict(_PENDING)})
+        assert error is None
+        assert events == [f"post timeout={index.WEBHOOK_TIMEOUT_SEC}", "write completed"]
+
     def test_a_missing_item_is_skipped_without_writing(self, monkeypatch):
         events, updates, error = self._run(monkeypatch, stored="missing")
         assert error is None and events == [] and updates == []
