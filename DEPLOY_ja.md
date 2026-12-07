@@ -27,7 +27,7 @@ Google Chat への通知は preview の機能で、実際の Google Chat スペ�
 
 既定のモデル（`cdk.json` の `modelIds`）は AWS Marketplace 経由で提供されています。このようなモデルを AWS アカウントで初めて呼ぶと、アカウントがそのモデルを購読します。呼ぶ人には `aws-marketplace:Subscribe`、`aws-marketplace:Unsubscribe`、`aws-marketplace:ViewSubscriptions` の権限が要り、アカウントには AWS Marketplace の購入に使える支払い方法が要ります。通知 Lambda のロールにはこれらの権限がないので、まだ有効でないモデルの呼び出しは `AccessDeniedException` で失敗し（購読の準備をしている最初の 15 分ほどは成功することがあります）、記事は投稿されません。初めて呼ぶと、そのモデルの利用規約（[Serverless Third-Party Model License Agreements](https://aws.amazon.com/legal/bedrock/third-party-models/)）にも同意したことになります。料金は使った分だけです。詳しくは [Request access to models](https://docs.aws.amazon.com/bedrock/latest/userguide/model-access.html) を参照してください。
 
-デプロイ（`deploy.sh`、Management Console、`cdk deploy` のどれでも）の前に、これらの権限を持つユーザーかロール（例 `AmazonBedrockFullAccess` を付けたもの）で、`modelRegion`（既定 `us-east-1`）の Region で、次のどちらかの方法で各モデルを一度有効にしてください。
+Management Console か `cdk deploy` でデプロイするときは、その前に、これらの権限を持つユーザーかロール（例 `AmazonBedrockFullAccess` を付けたもの）で、`modelRegion`（既定 `us-east-1`）の Region で、次のどちらかの方法で各モデルを一度有効にしてください。`deploy.sh` はこの手順を自分で行います（[deploy.sh はモデルを先に確かめる](#deploysh-はモデルを先に確かめる)）。
 
 - Amazon Bedrock のコンソールで **Model catalog** からモデルを選び、プレイグラウンドで 1 回メッセージを送る。
 - または AWS CLI（2.27.42 以降）で次を実行する。一覧は既定の `modelIds` なので、`modelIds` を変えた場合は合わせて変えてください。
@@ -39,15 +39,22 @@ Google Chat への通知は preview の機能で、実際の Google Chat スペ�
     aws bedrock create-foundation-model-agreement --region us-east-1 \
       --model-id "$MODEL" --offer-token "$TOKEN"
   done
-  for MODEL in anthropic.claude-sonnet-5-5 anthropic.claude-sonnet-5 anthropic.claude-haiku-5-5; do
-    aws bedrock get-foundation-model-availability --region us-east-1 \
-      --model-id "$MODEL" --query agreementAvailability.status --output text
+  for MODEL in global.anthropic.claude-sonnet-5-5 global.anthropic.claude-sonnet-5 global.anthropic.claude-haiku-5-5; do
+    aws bedrock-runtime converse --region us-east-1 --model-id "$MODEL" \
+      --messages '[{"role":"user","content":[{"text":"Reply with OK."}]}]' \
+      --inference-config '{"maxTokens":16}' --query stopReason --output text
   done
   ```
 
-  すべての状態が `AVAILABLE` になるまで、2 つ目のループを繰り返します（最大 15 分ほどかかります）。このコマンドは公開オファーに同意します。組織がモデルのプライベートオファーを持っている場合は、このコマンドを使わずに管理者に頼んでください（[管理者の方へ](#管理者の方へ)）。
+  2 つ目のループは各モデルを 1 回呼びます（短い要求で、モデルの通常の料金がかかります）。呼び出しが成功すれば、そのモデルは有効です。`AccessDeniedException` で失敗したら、2 分ほど待ってから 2 つ目のループをもう一度実行します。`get-foundation-model-availability` が `AVAILABLE` になるのを待つ方法は使わないでください。アカウントで有効にしていないモデルにも `AVAILABLE` を返すことがあります。また、購読があとで失敗する場合でも、最初の 15 分ほどは呼び出しが成功することがあるので、確実にするには 15 分後に 2 つ目のループをもう一度実行してください。このコマンドは公開オファーに同意します。組織がモデルのプライベートオファーを持っている場合は、このコマンドを使わずに管理者に頼んでください（[管理者の方へ](#管理者の方へ)）。
 
-モデル ID は `global.` や `us.` を外したものを使います。`modelIds` の先頭だけでなく全部のモデルを有効にしてください。スロットリングなどほかの理由で呼び出しが失敗したとき、通知 Lambda は次のモデルを使います。各 notifier の `filter.modelIds` のモデルも有効にしてください。呼べないと `topics` の判定が失敗し、すべての記事が通知されます。Claude Opus 4.7 より前の Anthropic のモデル（例 Claude Haiku 4.5）は、Model catalog から初回利用のフォーム（First Time Use）を一度出す必要もあります。一度有効にすれば、通知 Lambda は Marketplace の権限なしでそのモデルを呼べます。
+同意のコマンドでは、モデル ID から `global.` や `us.` を外します。モデルを呼ぶときは `modelIds` の ID のまま使います。`modelIds` の先頭だけでなく全部のモデルを有効にしてください。スロットリングなどほかの理由で呼び出しが失敗したとき、通知 Lambda は次のモデルを使います。各 notifier の `filter.modelIds` のモデルも有効にしてください。呼べないと `topics` の判定が失敗し、すべての記事が通知されます。Claude Opus 4.7 より前の Anthropic のモデル（例 Claude Haiku 4.5）は、Model catalog から初回利用のフォーム（First Time Use）を一度出す必要もあります。一度有効にすれば、通知 Lambda は Marketplace の権限なしでそのモデルを呼べます。
+
+#### deploy.sh はモデルを先に確かめる
+
+`deploy.sh` は、何かを作る前に、デプロイする全モデル（`cdk.json` の `modelIds`、または `--model-ids`）を、デプロイする人の認証情報で 1 回ずつ呼んで確かめます（短い要求で、モデルの通常の料金がかかります）。確かめた一覧をそのままビルドに渡すので、デプロイされるモデルは確かめたモデルと同じです。アカウントでまだ一度も呼んでいないモデルは、今の認証情報に購読の権限があれば、この最初の呼び出しで有効になり、利用規約にも同意したことになります。Amazon Bedrock のコンソールから初めて呼んだときと同じです。確認を飛ばすには `--skip-model-check` を付けます。
+
+まだ有効でないモデルがあれば、利用規約を示して `accept` の入力を求めます。非対話のときは `--accept-model-terms` を付けたときだけ有効にし、付けなければ終了コード 3 で止まります。モデルは公開オファーで有効にし、もう一度呼んで確かめます。今の認証情報で購読できないとき、またはモデルにオファーが 2 つ以上ある（プライベートオファーがある）ときは、終了コード 4 で止まり、管理者に渡す `model-access-request-<アカウント>-<日付>.md` を書きます。管理者が有効にしたら、同じオプションで `bash deploy.sh --check-models-only` を実行してから、デプロイしてください。購読があとで失敗する場合でも、最初の 15 分ほどは呼び出しが成功することがあるので、モデルを有効にしたら、確実にするには 15 分後にもう一度 `--check-models-only` を実行してください。モデルを有効にするには AWS CLI 2.27.42 以降が要ります（古ければ終了コード 5）。
 
 #### 管理者の方へ
 
@@ -108,6 +115,7 @@ bash deploy.sh --non-interactive \
   --webhook-url "https://hooks.slack.com/..." \
   --destination slack \
   --language japanese
+  # 任意: --accept-model-terms（「deploy.sh はモデルを先に確かめる」を参照）
 ```
 
 ## マルチテナントデプロイ
