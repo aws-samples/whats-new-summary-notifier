@@ -417,12 +417,9 @@ Follow the instruction. Start your response with <output>.
                 raise ValueError(f"unexpected output (stopReason={response.get('stopReason')})")
             return summary[0].strip(), clean_detail(detail[0]), metrics
         except (ClientError, ValueError) as error:
-            if isinstance(error, ClientError):
-                if error.response["Error"]["Code"] == "AccessDeniedException":
-                    raise
-                reason = error.response["Error"]["Code"]
-            else:
-                reason = str(error)
+            # AccessDeniedException falls back too: access is per model (a Marketplace model the
+            # account is not subscribed to, a model the role may not call), so another may work
+            reason = error.response["Error"]["Code"] if isinstance(error, ClientError) else str(error)
             if i < len(MODEL_IDS) - 1:
                 logger.warning(f"Model {model_id} failed ({reason}), falling back to next model")
                 count("ModelFallback")
