@@ -3,7 +3,7 @@
 ## IaC / インフラ
 - AWS CDK v2（TypeScript）— aws-cdk-lib ^2.278.0
 - `@aws-cdk/aws-lambda-python-alpha` で Python Lambda をビルド（Docker 必須）
-- CodeBuild によるリモートデプロイ（deploy.sh と Management Console 経由、イメージ `aws/codebuild/amazonlinux-x86_64-standard:6.0`、CDK CLI は package.json の `aws-cdk` を `npx cdk` で使用）。既存の CodeBuild プロジェクトも、再デプロイ（Console の update を含む）でこのイメージに更新し、destroy のビルドは `imageOverride` でこのイメージを使う。Console のイメージと環境の設定は `console/server/codebuild.ts` にある
+- CodeBuild によるリモートデプロイ（deploy.sh と Management Console 経由、CDK CLI は package.json の `aws-cdk` を `npx cdk` で使用）。イメージは `console/server/codebuild.ts` の `CODEBUILD_IMAGE` と `deploy.sh` の `CODEBUILD_IMAGE` で、2 つが同じ値であることを `test/codebuild-values.test.ts` が確かめる（ビルドの `nodejs:` の版も、`buildspec.yml` と 2 つの destroy の buildspec で同じであることを確かめる）。既存の CodeBuild プロジェクトも、再デプロイ（Console の update を含む）でこのイメージに更新し、destroy のビルドは `imageOverride` でこのイメージを使う
 
 ## Lambda ランタイム
 - Python 3.15（Lambda）/ Python 3.15（CodeBuild）
@@ -23,7 +23,7 @@
 
 ## 開発ツール
 - TypeScript ~5.9 / Node.js 22+（target: ES2022。CI の test は Node.js 22・24・26、その他の CI ジョブと CodeBuild は Node.js 26）
-- ESLint 9（flat config） + Prettier
+- ESLint 10（flat config） + Prettier
 - Jest 29 + ts-jest（TypeScript テスト）
 - pytest（Python テスト）— `uv run` 経由で実行
 - ruff（Python lint / format）— `uv run` 経由で実行
