@@ -187,7 +187,7 @@ cdk deploy
 ### 通知できなかったとき
 投稿の前の失敗のうち、次の回には起きないかもしれないもの（Bedrock のスロットリングや 5xx エラー、Webhook が 429 や 5xx を返す、接続できない、タイムアウト）では、通知 Lambda はエラーで終わり、Lambda がその記事を 2 回まで再試行します。最後の試行でも失敗したときは、項目に `summary_status` = `failed` と、`retries exhausted:` で始まる `failure_reason` を書きます。ストリームで 6 時間を超えて待った記事は再試行しません。通知 Lambda は試行の回数を項目の `notify_attempts` に数え、項目にすでに `summary_status` がある記録では何もしないので、同じ記録が 2 回届いても 2 回投稿しません。投稿の前に要約を項目の `pending` 属性に保存し、再試行ではその要約を使って、記事の取得・判定・要約をやり直さずに投稿します。`completed` を書くときに `pending` は消えます。Management Console は `pending` を表示しません。
 
-それ以外の失敗（要約する文が無い、Webhook の 4xx、モデルを使う権限が無い）は、DynamoDB の項目に `summary_status` = `failed` と `failure_reason` を書き、再試行しません。Webhook に要求を送ったのに 10 秒以内に答えが返らなかったときも、すでに投稿されているかもしれないので `failed` にします。まれに同じ記事を 2 回投稿する場合は、[配信は少なくとも 1 回](#配信は少なくとも-1-回)を参照してください。
+それ以外の失敗（要約する文が無い、Webhook の 4xx、モデルを使う権限が無い）は、DynamoDB の項目に `summary_status` = `failed` と `failure_reason` を書き、再試行しません。Webhook に要求を送ったのに 10 秒以内に答えが返らなかったときも、すでに投稿されているかもしれないので `failed` にします。`failed` や `filtered` を DynamoDB に書けなかったときは、通知 Lambda はエラーで終わり、状態が残らないままにせずに記事を再試行します。通知 Lambda はタイムアウトまで 45 秒以上残っているときだけ投稿を始め、投稿のあとは時間が残っていれば `completed` の書き込みをやり直します。まれに同じ記事を 2 回投稿する場合は、[配信は少なくとも 1 回](#配信は少なくとも-1-回)を参照してください。
 
 再試行しても失敗したときは、失敗したストリームの記録についてのメッセージ（記事そのものは含まない）を名前に `NotifyFailureQueue` を含む SQS キューに送ります。キューはメッセージを 14 日間保持します。スタックは CloudWatch アラームを 2 つ作ります。1 つはこのキューにメッセージがあるとき、もう 1 つは通知 Lambda がストリームから 30 分を超えて遅れたとき（`IteratorAge`）に鳴ります。`alarms` を設定しない限り、アラームにアクションはありません（「アラームの通知」を参照）。投稿されなかった記事は、`summary_status` が `failed` の項目と、`filter_result` の無い項目のうち `summary_status` が無いもの（6 時間を超えた記録など）です。
 
@@ -196,7 +196,8 @@ cdk deploy
 このスタックは、新しい記事を取りこぼさないことを優先して作っています。そのため、まれに同じ記事を 2 回投稿することがあります。チャットのチャネルに同じ記事の投稿がすでにあるかは確かめません。次の場合に、記事が 2 回投稿されたり、チャネルに届いているのに `failed` と記録されたりします。
 
 - **投稿されたあとに Webhook が 5xx を返す。** チャットのサービスの手前にあるプロキシやゲートウェイが、サービスがメッセージを表示したあとで 502 や 504 を返すことがあります。通知 Lambda は Webhook の 5xx をすべて「投稿されていない」として記事を再試行するので（「通知できなかったとき」を参照）、同じ記事がさらに 2 回まで投稿されることがあります。5xx で再試行するのは、サービスが本当に使えなかったときに記事を届けるためです。同じ記事の 2 回目の投稿がよく見られるときは、Webhook やその手前のプロキシの配信ログを確かめてください。
-- **Webhook が答えを返さない。** 要求を送ったのに 10 秒以内に答えが返らなかったときは、記事を再試行しないので、2 回投稿することはありません。項目には `summary_status` = `failed` と、`the message may have been posted` を含む `failure_reason` が入り、記事はチャネルに届いていることがあります。このような記事を手で投稿する前に、チャネルにすでにないかを確かめてください。
+- **Webhook が答えを返さない。** 要求を送ったのに 10 秒以内に答えが返らなかったときは、記事を再試行しないので、2 回投稿することはありません。項目には `summary_status` = `failed` と、`the message may have been posted` を含む `failure_reason` が入り、記事はチャネルに届いていることがあります。このような記事を手で投稿する前に、チャネルにすでにないかを確かめてください。この `failed` も書けなかったときは、通知 Lambda はエラーで終わって記事を再試行するので、2 回投稿されることがあります。
+- **投稿のあとの状態が書けない。** 投稿の直後に通知 Lambda が止まったときや、`completed` を書けないままだったとき（ログに `the completed status could not be written` が出ます）は、項目に `completed` が残らず、同じ記事がもう一度投稿されることがあります。
 - **削除のあとにスタックをデプロイし直す、または notifier の名前を変える。** クローラーが直近 7 日の記事を新しい記事として見つけ、もう一度投稿します。[削除のあとのデプロイ](#削除のあとのデプロイ)を参照してください。
 
 ### アラームの通知（オプション）
@@ -214,7 +215,7 @@ cdk deploy
 |---|---|
 | `email` | スタックが SNS トピックと、そのトピックへのメールの購読を作ります。トピックは TLS での要求だけを受け付け、このアカウントの CloudWatch アラームだけが発行できます。保存時の暗号化はしません。CloudWatch アラームは AWS 管理キー `alias/aws/sns` で暗号化したトピックに発行できず、通知の中身はアラーム名、状態、しきい値だけです |
 | `topicArn` | スタックと同じリージョンにある既存の SNS 標準トピック（Amazon Q Developer in chat applications で Slack に流すトピックなど）。スタックはアラームのアクションに足すだけで、トピックとそのポリシーは変えないので、トピックポリシーで `cloudwatch.amazonaws.com` に発行を許してください。カスタマー管理キーで暗号化したトピックはこちらを使います。キーポリシーで `cloudwatch.amazonaws.com` に `kms:Decrypt` と `kms:GenerateDataKey*` も許してください |
-| `noNewEntriesDays` | 新しい記事がこの日数（1〜7）続けて通知 Lambda に届かなかったときに ALARM になるアラームも作ります。スタックの全 notifier の記事を合わせて数えるので、どのフィードが止まったかは分かりません。クローラーのアラームでは拾えないもの（更新日が 7 日より古くて読み飛ばされるフィード、移転したフィード、無効になったスケジュールのルール）を拾います。新しいアラームは作られてから 2 日は評価しないので、新しいスタックが最初のクロールの前に ALARM になることはありません。What's New はほぼ毎日新しい記事があります。静かな週があるフィードでは、書かないか大きめの数にしてください |
+| `noNewEntriesDays` | 新しい記事がこの日数（1〜7）続けて通知 Lambda に届かなかったときに ALARM になるアラームも作ります。スタックの全 notifier の記事を合わせて数えるので、どのフィードが止まったかは分かりません。クローラーのアラームでは拾えないもの（記事に日付が無くて読み飛ばされるフィード、移転したフィード、無効になったスケジュールのルール）を拾います。新しいアラームは作られてから 2 日は評価しないので、新しいスタックが最初のクロールの前に ALARM になることはありません。What's New はほぼ毎日新しい記事があります。静かな週があるフィードでは、書かないか大きめの数にしてください |
 
 `email` と `topicArn` はどちらか 1 つだけを書きます。`noNewEntriesDays` はどちらとも、また単独でも書けます（単独のときアラームにアクションはありません）。値の形が違うとき、トピックが別のリージョンにあるときは、`cdk synth` がメッセージを出して止まります。`deploy.sh` では `--alarm-email <アドレス>` か `--alarm-topic-arn <ARN>` を付け、必要なら `--no-new-entries-days <N>` も付けます（対話モードでもメールアドレスを尋ねます）。スクリプトがこれらの値を `alarms` としてビルドに渡します。更新のたびに同じオプションを付けてください。付けずに更新すると通知が外れます。Management Console では GUI エディタの「Alarm notifications」に入力します。更新のときは、スタックがデプロイされたときの設定が入った状態で開きます。
 
@@ -233,7 +234,7 @@ aws logs describe-log-groups --log-group-name-prefix WhatsNewSummaryNotifier --q
 以前のバージョンから更新して 14 日の間は、それより前のイベントが `/aws/lambda/<スタック名>-NotifyNewEntry...` と `/aws/lambda/<スタック名>-newsCrawler...` に残っています。更新の前後をまとめて調べるときは、Logs Insights で両方のロググループを選んでください。
 
 ### クロールが失敗したとき
-クローラーは notifier のすべての RSS フィードを読んでから、フィードを取得・解析できなかった、フィードに更新日が無い、記事を DynamoDB に書けなかった（保存済みの記事は失敗ではありません）のどれかがあれば失敗します。失敗したクロールは Lambda が 2 回（1 分後と、さらに 2 分後）再試行し、そのあと捨てます。次の毎時のクロールがフィードの直近 7 日分を読み直すので、問題が数日のうちに直れば記事は失われません。
+クローラーは notifier のすべての RSS フィードを読んでから、フィードを取得・解析できなかった（15 秒応答しないホストを含む）、記事を DynamoDB に書けなかった（保存済みの記事は失敗ではありません）のどちらかがあれば失敗します。7 日の判定は記事ごとの日付（`pubDate`、Atom では `updated`）で行います。読める日付の無い記事は `WARNING: RSS` のログを出して飛ばし、クロールの失敗にはしません。失敗したクロールは Lambda が 2 回（1 分後と、さらに 2 分後）再試行し、そのあと捨てます。次の毎時のクロールがフィードの直近 7 日分を読み直すので、問題が数日のうちに直れば記事は失われません。
 
 スタックのクローラーの `AsyncEventsDropped` メトリクスのアラームは、クロールが捨てられると ALARM になります（アクションが付くのは `alarms` を設定したときだけです）。どのフィードがなぜ失敗したかは、クローラーのロググループで `ERROR: RSS` を検索してください。このアラームができる前は、こうしたクロールはエラーにならずに終わっていました。すでに壊れているフィードがあると、更新のすぐあとにアラームが ALARM になります。
 
@@ -263,6 +264,7 @@ bash deploy.sh --destroy --tenant test  # 特定テナント
 | 古い Lambda のロググループ（3 つ。スタックが自分でロググループを作るようになる前に最初にデプロイしたスタックだけ） | `/aws/lambda/<スタック名>-NotifyNewEntry...`、`-newsCrawler...`、`-LogRetention...` | 以前の `logRetention` の設定がスタックの外で作ったものです |
 | CodeBuild のロググループ | `/aws/codebuild/whats-new-summary-notifier[-<テナント名>]` | CodeBuild が作ります。`deploy.sh` はプロジェクトを消しますが、ログは消しません |
 | CDKToolkit スタックとその資産バケット | `CDKToolkit`、`cdk-hnb659fds-assets-<アカウント ID>-<リージョン>` | `cdk bootstrap` が作り、同じアカウントとリージョンのすべての CDK アプリが共有します。CDKToolkit を削除してもバケットは残ります（`DELETE_SKIPPED`） |
+| Management Console のソースバケット（[Management Console](CONSOLE_ja.md) を使ったときだけ） | `wnsn-deploy-<アカウント ID>-<リージョン>-an` | 同じアカウントとリージョンでコンソールからデプロイしたすべてのテナントが共有します。コンソールのクリーンアップはこのバケットを消しません。`source/` 以下の zip はライフサイクルのルールで 7 日後に消えます。空のバケットには保存の料金がかかりません |
 
 `<スタック名>` は `WhatsNewSummaryNotifierStack`、テナントなら `WhatsNewSummaryNotifier-<テナント名>` です（ロググループの名前では長い名前が途中で切られます）。削除する場合は、destroy が終わってから次のように実行します。
 
@@ -276,9 +278,15 @@ aws logs describe-log-groups --log-group-name-prefix WhatsNewSummaryNotifier --q
 aws logs describe-log-groups --log-group-name-prefix /aws/lambda/WhatsNewSummaryNotifier --query 'logGroups[].logGroupName'
 aws logs describe-log-groups --log-group-name-prefix /aws/codebuild/whats-new-summary-notifier --query 'logGroups[].logGroupName'
 aws logs delete-log-group --log-group-name <ロググループ名>
+
+# Management Console のソースバケット（このリージョンにコンソールでデプロイしたテナントが残っていないときだけ）
+aws codebuild list-projects --query "projects[?starts_with(@, 'whats-new-summary-notifier')]"
+aws s3api head-bucket --bucket wnsn-deploy-<アカウント ID>-<リージョン>-an --expected-bucket-owner <アカウント ID>
+aws s3 rm s3://wnsn-deploy-<アカウント ID>-<リージョン>-an/source/ --recursive
+aws s3api delete-bucket --bucket wnsn-deploy-<アカウント ID>-<リージョン>-an --expected-bucket-owner <アカウント ID>
 ```
 
-CDKToolkit は、同じアカウントとリージョンでほかの CDK アプリが使っていないときだけ削除してください。資産バケットはバージョニングが有効なので、オブジェクトのすべてのバージョンと削除マーカーを消してからバケットを削除します（S3 コンソールの「空にする」を使ってから削除するなど）。ほかのテナントやスタックのテーブルやロググループも同じ接頭辞に当たることがあるので、削除する前に名前を 1 つずつ確かめてください。
+CDKToolkit は、同じアカウントとリージョンでほかの CDK アプリが使っていないときだけ削除してください。資産バケットはバージョニングが有効なので、オブジェクトのすべてのバージョンと削除マーカーを消してからバケットを削除します（S3 コンソールの「空にする」を使ってから削除するなど）。コンソールのソースバケットは、自分でバージョニングを有効にしていなければバージョニングされていません。有効にしている場合は、期限切れの zip が古いバージョンとして残って料金がかかり続け、すべてのバージョンと削除マーカーを消してからでないとバケットを削除できません。ほかのテナントやスタックのテーブルやロググループも同じ接頭辞に当たることがあるので、削除する前に名前を 1 つずつ確かめてください。
 
 ### 削除のあとのデプロイ
 
