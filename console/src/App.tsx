@@ -1,5 +1,7 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 
+import { ConsoleNotes, ModeNote, TestNote } from './ConsoleNotes';
+
 type Stack = {
   stackName: string; region: string; tenant: string; status: string;
   createdAt: string; updatedAt: string;
@@ -434,6 +436,8 @@ export function App() {
             </div>
           </div>
 
+          <ConsoleNotes />
+
           {error && (
             <div className="bg-red-50 border border-red-200 rounded-lg p-3 mb-6 flex items-center justify-between">
               <span className="text-sm text-red-700">⚠️ {error}</span>
@@ -448,6 +452,7 @@ export function App() {
                 <h2 className="text-sm font-semibold text-gray-900">
                   Deployed Stacks <span className="text-gray-400 font-normal">({stacks.length})</span>
                 </h2>
+                <TestNote />
               </div>
               <div className="divide-y divide-gray-100">
                 {stacks.map((s) => (
@@ -595,6 +600,7 @@ export function App() {
               </h3>
             </div>
             <div className="px-6 py-4 space-y-4 overflow-auto flex-1">
+              <ModeNote mode={deployMode} />
               {deployMode === 'destroy' ? (
                 <>
                   <div className="bg-red-50 border border-red-200 rounded-lg p-3 text-sm text-red-800">
