@@ -25,7 +25,7 @@ Google Chat への通知は preview の機能で、実際の Google Chat スペ�
 
 ### 2. Bedrock のモデルを有効にする
 
-既定のモデル（`cdk.json` の `modelIds`）は AWS Marketplace 経由で提供されています。このようなモデルを AWS アカウントで初めて呼ぶと、アカウントがそのモデルを購読します。呼ぶ人には `aws-marketplace:Subscribe`、`aws-marketplace:Unsubscribe`、`aws-marketplace:ViewSubscriptions` の権限が要り、アカウントには AWS Marketplace の購入に使える支払い方法が要ります。通知 Lambda のロールにはこれらの権限がないので、まだ有効でないモデルの呼び出しは `AccessDeniedException` で失敗し（購読の準備をしている最初の 15 分ほどは成功することがあります）、記事は投稿されません。初めて呼ぶと、そのモデルの利用規約（[Serverless Third-Party Model License Agreements](https://aws.amazon.com/legal/bedrock/third-party-models/)）にも同意したことになります。料金は使った分だけです。詳しくは [Request access to models](https://docs.aws.amazon.com/bedrock/latest/userguide/model-access.html) を参照してください。
+既定のモデル（`cdk.json` の `modelIds`）は AWS Marketplace 経由で提供されています。このようなモデルを AWS アカウントで初めて呼ぶと、アカウントがそのモデルを購読します。呼ぶ人には `aws-marketplace:Subscribe`、`aws-marketplace:Unsubscribe`、`aws-marketplace:ViewSubscriptions` の権限が要り、アカウントには AWS Marketplace の購入に使える支払い方法が要ります。通知 Lambda のロールにはこれらの権限がないので、まだ有効でないモデルの呼び出しは `AccessDeniedException` で失敗します（購読の準備をしている最初の 15 分ほどは成功することがあります）。このとき通知 Lambda は `modelIds` の次のモデルで要約し、一覧のどのモデルも呼べなければ、記事は投稿されません。初めて呼ぶと、そのモデルの利用規約（[Serverless Third-Party Model License Agreements](https://aws.amazon.com/legal/bedrock/third-party-models/)）にも同意したことになります。料金は使った分だけです。詳しくは [Request access to models](https://docs.aws.amazon.com/bedrock/latest/userguide/model-access.html) を参照してください。
 
 Management Console か `cdk deploy` でデプロイするときは、その前に、これらの権限を持つユーザーかロール（例 `AmazonBedrockFullAccess` を付けたもの）で、`modelRegion`（既定 `us-east-1`）の Region で、次のどちらかの方法で各モデルを一度有効にしてください。`deploy.sh` はこの手順を自分で行います（[deploy.sh はモデルを先に確かめる](#deploysh-はモデルを先に確かめる)）。
 
@@ -48,7 +48,7 @@ Management Console か `cdk deploy` でデプロイするときは、その前�
 
   2 つ目のループは各モデルを 1 回呼びます（短い要求で、モデルの通常の料金がかかります）。呼び出しが成功すれば、そのモデルは有効です。`AccessDeniedException` で失敗したら、2 分ほど待ってから 2 つ目のループをもう一度実行します。`get-foundation-model-availability` が `AVAILABLE` になるのを待つ方法は使わないでください。アカウントで有効にしていないモデルにも `AVAILABLE` を返すことがあります。また、購読があとで失敗する場合でも、最初の 15 分ほどは呼び出しが成功することがあるので、確実にするには 15 分後に 2 つ目のループをもう一度実行してください。このコマンドは公開オファーに同意します。組織がモデルのプライベートオファーを持っている場合は、このコマンドを使わずに管理者に頼んでください（[管理者の方へ](#管理者の方へ)）。
 
-同意のコマンドでは、モデル ID から `global.` や `us.` を外します。モデルを呼ぶときは `modelIds` の ID のまま使います。`modelIds` の先頭だけでなく全部のモデルを有効にしてください。スロットリングなどほかの理由で呼び出しが失敗したとき、通知 Lambda は次のモデルを使います。各 notifier の `filter.modelIds` のモデルも有効にしてください。呼べないと `topics` の判定が失敗し、すべての記事が通知されます。Claude Opus 4.7 より前の Anthropic のモデル（例 Claude Haiku 4.5）は、Model catalog から初回利用のフォーム（First Time Use）を一度出す必要もあります。一度有効にすれば、通知 Lambda は Marketplace の権限なしでそのモデルを呼べます。
+同意のコマンドでは、モデル ID から `global.` や `us.` を外します。モデルを呼ぶときは `modelIds` の ID のまま使います。`modelIds` の先頭だけでなく全部のモデルを有効にしてください。スロットリングや `AccessDeniedException` などで呼び出しが失敗すると、通知 Lambda は次のモデルに切り替えるので、有効でないモデルが 1 つあっても、ほかのモデルが使えれば要約は続きます。ただし、そのモデルに届く記事ごとに失敗する呼び出しが 1 回増え、要約は選んだものより後ろのモデルで作られます。切り替えに頼らず、デプロイの前にモデルを確かめてください（`deploy.sh` は自動で確かめます）。各 notifier の `filter.modelIds` のモデルも有効にしてください。呼べないと `topics` の判定が失敗し、すべての記事が通知されます。Claude Opus 4.7 より前の Anthropic のモデル（例 Claude Haiku 4.5）は、Model catalog から初回利用のフォーム（First Time Use）を一度出す必要もあります。一度有効にすれば、通知 Lambda は Marketplace の権限なしでそのモデルを呼べます。
 
 #### deploy.sh はモデルを先に確かめる
 
@@ -260,7 +260,7 @@ cdk deploy
 ### 通知できなかったとき
 投稿の前の失敗のうち、次の回には起きないかもしれないもの（Bedrock のスロットリングや 5xx エラー、Webhook が 429 や 5xx を返す、接続できない、タイムアウト）では、通知 Lambda はエラーで終わり、Lambda がその記事を 2 回まで再試行します。最後の試行でも失敗したときは、項目に `summary_status` = `failed` と、`retries exhausted:` で始まる `failure_reason` を書きます。ストリームで 6 時間を超えて待った記事は再試行しません。通知 Lambda は試行の回数を項目の `notify_attempts` に数え、項目にすでに `summary_status` がある記録では何もしないので、同じ記録が 2 回届いても 2 回投稿しません。投稿の前に要約を項目の `pending` 属性に保存し、再試行ではその要約を使って、記事の取得・判定・要約をやり直さずに投稿します。`completed` を書くときに `pending` は消えます。Management Console は `pending` を表示しません。
 
-それ以外の失敗（要約する文が無い、Webhook の 4xx、モデルを使う権限が無い）は、DynamoDB の項目に `summary_status` = `failed` と `failure_reason` を書き、再試行しません。`failure_reason` に `AccessDeniedException` があり AWS Marketplace に触れているときは、そのモデルがアカウントで有効になっていません（[Bedrock のモデルを有効にする](#2-bedrock-のモデルを有効にする)）。Webhook に要求を送ったのに 10 秒以内に答えが返らなかったときも、すでに投稿されているかもしれないので `failed` にします。`failed` や `filtered` を DynamoDB に書けなかったときは、通知 Lambda はエラーで終わり、状態が残らないままにせずに記事を再試行します。通知 Lambda はタイムアウトまで 45 秒以上残っているときだけ投稿を始め、投稿のあとは時間が残っていれば `completed` の書き込みをやり直します。まれに同じ記事を 2 回投稿する場合は、[配信は少なくとも 1 回](#配信は少なくとも-1-回)を参照してください。
+それ以外の失敗（要約する文が無い、Webhook の 4xx、`modelIds` のどのモデルも呼べない）は、DynamoDB の項目に `summary_status` = `failed` と `failure_reason` を書き、再試行しません。全モデルが失敗したときの `failure_reason` は最後のモデルのエラーで、ほかのモデルのエラーはログに出ます。`failure_reason` に `AccessDeniedException` があり AWS Marketplace に触れているときは、そのモデルがアカウントで有効になっていません（[Bedrock のモデルを有効にする](#2-bedrock-のモデルを有効にする)）。Webhook に要求を送ったのに 10 秒以内に答えが返らなかったときも、すでに投稿されているかもしれないので `failed` にします。`failed` や `filtered` を DynamoDB に書けなかったときは、通知 Lambda はエラーで終わり、状態が残らないままにせずに記事を再試行します。通知 Lambda はタイムアウトまで 45 秒以上残っているときだけ投稿を始め、投稿のあとは時間が残っていれば `completed` の書き込みをやり直します。まれに同じ記事を 2 回投稿する場合は、[配信は少なくとも 1 回](#配信は少なくとも-1-回)を参照してください。
 
 再試行しても失敗したときは、失敗したストリームの記録についてのメッセージ（記事そのものは含まない）を名前に `NotifyFailureQueue` を含む SQS キューに送ります。キューはメッセージを 14 日間保持します。スタックは CloudWatch アラームを 2 つ作ります。1 つはこのキューにメッセージがあるとき、もう 1 つは通知 Lambda がストリームから 30 分を超えて遅れたとき（`IteratorAge`）に鳴ります。`alarms` を設定しない限り、アラームにアクションはありません（「アラームの通知」を参照）。投稿されなかった記事は、`summary_status` が `failed` の項目と、`filter_result` の無い項目のうち `summary_status` が無いもの（6 時間を超えた記録など）です。
 
@@ -318,7 +318,7 @@ aws logs describe-log-groups --log-group-name-prefix WhatsNewSummaryNotifier --q
 | `Filtered` | `filter.categories` か `topics` の判定で記事を外した | - |
 | `Failed` | 記事をあきらめ、項目に `summary_status` = `failed` を書いた（Webhook の 4xx、モデルを使う権限が無い、本文が無い、再試行を使い切った） | 1 時間の合計が 1 以上 |
 | `RelevanceFailOpen` | `topics` の判定でどのモデルからも有効な答えが返らず、判定なしで投稿した | 1 時間の合計が 1 以上。`filter.topics` のある notifier があるときだけ |
-| `ModelFallback` | 要約で `modelIds` の次のモデルに切り替えた | - |
+| `ModelFallback` | 要約で `modelIds` の次のモデルに切り替えた（スロットリング、`AccessDeniedException`、想定外の出力など） | - |
 | `DescriptionFallback` | 記事のページが使えず、RSS の説明文を要約した | - |
 
 `Notified + Filtered + Failed` がその期間に処理を終えた記事の数なので、`ModelFallback` や `DescriptionFallback` をその割合としてグラフにできます。再試行した記録は、そのたびに劣化の数だけを入れた行を書きます。どの記事・notifier・モデルかはメトリクスでは分からないので、EMF の行の前後のログで確かめます。Bedrock のトークン数、レイテンシー、スロットリングはモデルごとに `AWS/Bedrock` 名前空間にあるので、数え直しません。費用は us-east-1 で、カスタムメトリクス 6 個が 1 個あたり月 0.30 ドル（1 スタックで 1.80 ドル）、アラームが 1 個あたり月 0.10 ドルです（[CloudWatch の料金](https://aws.amazon.com/cloudwatch/pricing/)）。

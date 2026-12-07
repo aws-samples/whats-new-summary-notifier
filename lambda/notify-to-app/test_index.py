@@ -269,6 +269,32 @@ class TestSummarizeBlog:
         )
         assert metrics["model_id"] == "model-b"
 
+    def test_falls_back_on_access_denied(self, monkeypatch):
+        # A model the account or the role cannot use must not stop the others
+        index._metrics.clear()
+        (summary, _, metrics), client = self._run(
+            monkeypatch,
+            [_FakeClientError("AccessDeniedException", 403), self._response([{"text": self.OUTPUT}])],
+        )
+        assert summary == "short summary" and metrics["model_id"] == "model-b"
+        assert [c.kwargs["modelId"] for c in client.converse.call_args_list] == ["model-a", "model-b"]
+        assert index._metrics == {"ModelFallback": 1}
+        index._metrics.clear()
+
+    def test_falls_back_on_throttling(self, monkeypatch):
+        (_, _, metrics), _ = self._run(
+            monkeypatch,
+            [_FakeClientError("ThrottlingException", 429), self._response([{"text": self.OUTPUT}])],
+        )
+        assert metrics["model_id"] == "model-b"
+        index._metrics.clear()
+
+    def test_every_model_denied_raises_the_last_error(self, monkeypatch):
+        with pytest.raises(_FakeClientError) as raised:
+            self._run(monkeypatch, [_FakeClientError("AccessDeniedException", 403)] * 2)
+        assert raised.value.response["Error"]["Code"] == "AccessDeniedException"
+        index._metrics.clear()
+
     def test_does_not_send_temperature(self, monkeypatch):
         _, client = self._run(monkeypatch, [self._response([{"text": self.OUTPUT}])])
         assert "temperature" not in client.converse.call_args.kwargs["inferenceConfig"]
@@ -335,6 +361,11 @@ class TestJudgeRelevance:
         result, client = self._run(monkeypatch, [_FakeClientError("ThrottlingException"), self._response("<relevant>no</relevant>")])
         assert result is False
         assert client.converse.call_count == 2
+
+    def test_falls_back_when_a_model_is_denied(self, monkeypatch):
+        # The topics check has always moved on after any error, AccessDeniedException included
+        result, client = self._run(monkeypatch, [_FakeClientError("AccessDeniedException", 403), self._response("<relevant>yes</relevant>")])
+        assert result is True and client.converse.call_count == 2
 
     def test_every_model_failing_is_unknown(self, monkeypatch):
         assert self._run(monkeypatch, [RuntimeError("x"), _FakeClientError("AccessDeniedException")])[0] is None
@@ -604,6 +635,9 @@ class TestIsRetryable:
 # A summary an earlier attempt saved in the item's pending attribute
 _PENDING = {"summary": "saved", "detail": "- saved", "summary_source": "article", "model_id": "m",
             "latency_sec": "1", "input_tokens": 5, "output_tokens": 6}
+# Converse answers for the handler tests that run the real summarize_blog
+_OK = {"output": {"message": {"content": [{"text": TestSummarizeBlog.OUTPUT}]}}, "stopReason": "end_turn", "usage": {}}
+_DENIED = _FakeClientError("AccessDeniedException", 403)
 
 
 @pytest.mark.usefixtures("real_error_classes")
@@ -611,7 +645,10 @@ class TestHandlerFailures:
     """The handler re-raises only failures before the post that a retry may fix."""
 
     def _run(self, monkeypatch, summarize_error=None, post_error=None, update_error=None, content="body",
-             remaining_ms=None, stored=None, pending_error=None, write_errors=None, topics=None, relevant=None):
+             remaining_ms=None, stored=None, pending_error=None, write_errors=None, topics=None, relevant=None,
+             bedrock=None):
+        # bedrock: what each Converse call returns or raises, in order. With it the real
+        # summarize_blog runs against a fake client instead of a fake summarize_blog.
         events, updates, saved = [], [], []
         # Errors a status write raises, by status, in order; a status not listed is written
         write_errors = {k: list(v) for k, v in (write_errors or {}).items()}
@@ -677,7 +714,21 @@ class TestHandlerFailures:
                 raise post_error
             return _Res()
 
-        monkeypatch.setattr(index, "summarize_blog", fake_summarize)
+        if bedrock is None:
+            monkeypatch.setattr(index, "summarize_blog", fake_summarize)
+        else:
+            answers = list(bedrock)
+
+            def fake_converse(**kw):
+                events.append(f"converse {kw['modelId']}")
+                answer = answers.pop(0)
+                if isinstance(answer, Exception):
+                    raise answer
+                return answer
+
+            client = MagicMock()
+            client.converse.side_effect = fake_converse
+            monkeypatch.setattr(index, "get_bedrock_client", lambda **_: client)
         monkeypatch.setattr(index.urllib.request, "urlopen", fake_urlopen)
         monkeypatch.setattr(index.time, "sleep", lambda s: None)
         image = {"category": {"S": "c"}, "pubtime": {"S": "t"}, "title": {"S": "T"},
@@ -721,6 +772,41 @@ class TestHandlerFailures:
         assert error is None
         assert events == ["fetch", "summarize", "write failed"]
         assert "AccessDeniedException" in self._failure(updates)
+
+    def test_a_denied_first_model_is_summarized_by_the_next_and_posted(self, monkeypatch):
+        events, updates, error = self._run(monkeypatch, bedrock=[_DENIED, _OK])
+        assert error is None
+        assert events == ["fetch", "converse model-a", "converse model-b", "save pending",
+                          f"post timeout={index.WEBHOOK_TIMEOUT_SEC}", "write completed"]
+        assert self.saved[0]["model_id"] == "model-b"
+        assert updates[-1]["ExpressionAttributeValues"][":m"] == "model-b"
+
+    def test_every_model_denied_is_marked_failed_with_the_reason(self, monkeypatch):
+        events, updates, error = self._run(monkeypatch, bedrock=[_DENIED, _DENIED])
+        assert error is None
+        assert events == ["fetch", "converse model-a", "converse model-b", "write failed"]
+        assert "AccessDeniedException" in self._failure(updates) and self.saved == []
+
+    def test_a_denied_model_then_throttling_is_retried(self, monkeypatch):
+        # The last model's error decides: throttling is retried, as before
+        events, updates, error = self._run(monkeypatch, bedrock=[_DENIED, _FakeClientError("ThrottlingException", 429)])
+        assert isinstance(error, _FakeClientError) and updates == [] and self.saved == []
+        assert events == ["fetch", "converse model-a", "converse model-b"]
+
+    def test_throttling_then_a_denied_last_model_is_marked_failed(self, monkeypatch):
+        events, updates, error = self._run(monkeypatch, bedrock=[_FakeClientError("ThrottlingException", 429), _DENIED])
+        assert error is None and events[-1] == "write failed"
+        assert "AccessDeniedException" in self._failure(updates)
+
+    def test_another_non_retryable_error_on_every_model_is_marked_failed(self, monkeypatch):
+        _, updates, error = self._run(monkeypatch, bedrock=[_FakeClientError("ValidationException")] * 2)
+        assert error is None and "ValidationException" in self._failure(updates)
+
+    def test_a_retry_with_a_saved_summary_calls_no_model(self, monkeypatch):
+        events, _, error = self._run(monkeypatch, stored={"notify_attempts": 2, "pending": dict(_PENDING)},
+                                     bedrock=[_DENIED, _DENIED])
+        assert error is None
+        assert events == [f"post timeout={index.WEBHOOK_TIMEOUT_SEC}", "write completed"]
 
     def test_no_text_is_marked_failed(self, monkeypatch):
         events, updates, error = self._run(monkeypatch, content=None)
@@ -934,6 +1020,15 @@ class TestMetrics:
         counts = self._handler_counts(monkeypatch, capsys)
         assert counts == {"Notified": 1, "Filtered": 0, "Failed": 0, "RelevanceFailOpen": 0, "ModelFallback": 0,
                           "DescriptionFallback": 0}
+
+    def test_a_denied_first_model_counts_model_fallback(self, monkeypatch, capsys):
+        counts = self._handler_counts(monkeypatch, capsys,
+                                      bedrock=[_DENIED, _OK])
+        assert counts["Notified"] == 1 and counts["ModelFallback"] == 1 and counts["Failed"] == 0
+
+    def test_every_model_denied_counts_failed(self, monkeypatch, capsys):
+        counts = self._handler_counts(monkeypatch, capsys, bedrock=[_DENIED] * 2)
+        assert counts["Failed"] == 1 and counts["Notified"] == 0 and counts["ModelFallback"] == 1
 
     def test_a_failed_article_counts_failed(self, monkeypatch, capsys):
         counts = self._handler_counts(monkeypatch, capsys, post_error=_http_error(400))
