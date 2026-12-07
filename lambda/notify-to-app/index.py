@@ -189,9 +189,10 @@ def mark_failed(item, reason):
     Raises the write's error, so the event source retries the record.
     """
     reason = reason[:MAX_REASON_CHARS]
-    count("Failed")
     print(f"ERROR: {item['rss_link']} is not notified: {reason}")
     write_status(item, "SET summary_status = :st, failure_reason = :r", {":st": "failed", ":r": reason})
+    # Counted after the write: a failed write retries the record, which would count it again
+    count("Failed")
 
 
 def time_left_ms(context):
@@ -554,8 +555,8 @@ def push_notification(item_list, context=None, pending=None):
                 relevant = judge_relevance(content, topics, notifier_filter(notifier, "modelIds") or MODEL_IDS)
                 if relevant is False:
                     print(f"skip {item_url}: not about the notifier's topics")
-                    count("Filtered")
                     write_status(item, "SET summary_status = :st", {":st": "filtered"})
+                    count("Filtered")
                     continue
 
             # Summarize the blog

@@ -941,6 +941,15 @@ class TestMetrics:
                                       stored={"notify_attempts": index.MAX_ATTEMPTS})
         assert counts["Failed"] == 1
 
+    @pytest.mark.parametrize("kwargs", [
+        {"content": None, "write_errors": {"failed": [_FakeClientError("ThrottlingException")]}},
+        {"topics": ["AI"], "relevant": False, "write_errors": {"filtered": [_FakeClientError("ThrottlingException")]}},
+    ])
+    def test_a_status_write_that_fails_counts_no_outcome(self, monkeypatch, capsys, kwargs):
+        # The record is retried, and the retry counts the outcome once
+        counts = self._handler_counts(monkeypatch, capsys, **kwargs)
+        assert counts["Failed"] == counts["Filtered"] == counts["Notified"] == 0
+
     def test_a_duplicate_delivery_counts_nothing(self, monkeypatch, capsys):
         counts = self._handler_counts(monkeypatch, capsys, stored={"notify_attempts": 2, "summary_status": "completed"})
         assert set(counts.values()) == {0}
