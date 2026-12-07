@@ -142,3 +142,10 @@ When deploying via the Management Console:
 1. GUI/JSON editor values are written to a temp config file
 2. Passed to CDK via `-c config=/tmp/cdk-context-config.json`
 3. Config file values **override** `cdk.json` defaults
+
+## Known limitations
+
+- **Use the console in one browser tab.** All tabs save the build panel under one localStorage key. When you start builds in two tabs and reload one of them, that tab shows the build of the other tab instead of its own. Close the other tabs before you deploy, update or destroy.
+- **One build per tenant at a time.** A deploy, update and destroy of a tenant use the same CodeBuild project, and a deploy or update rewrites the project's source before it starts its build. Wait until the build of a tenant has finished before you start another deploy, update or destroy of the same tenant, from the console or from `deploy.sh`; otherwise a build can run with the source of the other one. See [Destroy](DEPLOY.md#destroy).
+- **Deploy a new tenant once, and wait.** The first deploy of a tenant creates its IAM role and waits 10 seconds for the role to become usable. A second deploy of the same new tenant started in those seconds does not wait, and its build can fail to start with an error message. Wait a few seconds and deploy again.
+- **Test marks only the last stack.** The **▶️ Test** button shows ⏳ and is disabled only for the stack you clicked last. When you click **▶️ Test** on another stack, the first stack's button is enabled again while its crawl may still be running, and clicking it starts another crawl. The extra crawl does not post anything twice, because articles that are already stored are not written again. Wait for the result of one Test before you start another.

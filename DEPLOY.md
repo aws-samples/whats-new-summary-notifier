@@ -178,6 +178,8 @@ Without `filter`, every new article is summarized and posted, as before. Add `fi
 
 Each `topics` check is one more Bedrock call per article that passes `categories`. Changing or removing `filter` later does not post the articles that were filtered out before. `cdk synth` fails with a message when `filter` has the wrong shape or makes the settings too large for a Lambda environment (4 KB) or an EventBridge target input (8,192 characters).
 
+When the same article (the same link) is in more than one `rssUrl` feed of a notifier, the crawler stores it once, from the first feed it reads the article from (the earlier one in `rssUrl` when both have it), and checks `categories` against that feed's tags only. If the feeds tag the article differently, it can be skipped even though the other feed's tags match. To avoid this, put in `categories` the tags that each of the feeds uses, or do not put feeds that carry the same articles in one notifier.
+
 ### How articles are read
 The notify Lambda opens each article URL from the RSS feed and summarizes the text of its `<main>` element, or `<article>`, or `<body>` (without navigation, headers, footers and scripts), up to 50,000 characters. When the page cannot be fetched or has less than 200 characters of text, the RSS description of the entry is summarized instead; when neither is available, the article is not posted and its item gets `summary_status` = `failed`. `summary_source` in the DynamoDB item shows which one was used.
 
@@ -186,9 +188,18 @@ Requests send a `whats-new-summary-notifier` User-Agent and go only to public `h
 ### When an article is not notified
 Some failures before the post may not happen again on a later attempt: Bedrock throttling or a 5xx error, a webhook that answers 429 or 5xx, a connection that cannot be made, or a timeout. For these, the notify Lambda fails, and Lambda retries the article up to 2 times. When the last attempt fails too, the item gets `summary_status` = `failed` and a `failure_reason` that starts with `retries exhausted:`. An article that has waited in the stream for more than 6 hours is not retried. The notify Lambda counts its attempts in the item's `notify_attempts`, and does nothing for a stream record whose item already has a `summary_status`, so a record delivered twice is not posted twice. Before the post, it saves the summary in the item's `pending` attribute; a retry posts that summary without fetching, checking or summarizing the article again, and the `completed` write removes `pending`. The Management Console does not show `pending`.
 
-Any other failure (no text to summarize, a webhook 4xx, no access to the model) is written to the DynamoDB item as `summary_status` = `failed` with a `failure_reason`, and the article is not retried. When the webhook request was sent but no answer came back within 10 seconds, the article is also marked `failed`, because it may already have been posted. When a `failed` or `filtered` status cannot be written to DynamoDB, the notify Lambda fails, so the article is retried rather than left without a status. The notify Lambda starts a post only with at least 45 seconds left before its timeout, and after the post it tries the `completed` write again while there is time. An article is posted twice only in rare cases: the Lambda stops right after a post, the `completed` write keeps failing (the log shows `the completed status could not be written`), or the `failed` write fails after a webhook request that got no answer.
+Any other failure (no text to summarize, a webhook 4xx, no access to the model) is written to the DynamoDB item as `summary_status` = `failed` with a `failure_reason`, and the article is not retried. When the webhook request was sent but no answer came back within 10 seconds, the article is also marked `failed`, because it may already have been posted. When a `failed` or `filtered` status cannot be written to DynamoDB, the notify Lambda fails, so the article is retried rather than left without a status. The notify Lambda starts a post only with at least 45 seconds left before its timeout, and after the post it tries the `completed` write again while there is time. For the rare cases where an article is posted twice, see [Delivery is at least once](#delivery-is-at-least-once).
 
 When the retries do not help, Lambda sends a message about the failed stream record (not the article itself) to the SQS queue whose name contains `NotifyFailureQueue`, which keeps messages for 14 days. The stack creates two CloudWatch alarms: one when that queue has a message, and one when the notify Lambda is more than 30 minutes behind the stream (`IteratorAge`). They have no actions unless you set `alarms` (see "Alarm notifications"). To find articles that were not posted, look for items whose `summary_status` is `failed`, or is not set on an item without a `filter_result` (for example, a record older than 6 hours).
+
+### Delivery is at least once
+
+The stack is built so that no new article is lost, even if that means posting an article twice in rare cases. It does not look in the chat channel for an earlier post of the same article. An article can be posted twice, or be in the channel and marked `failed`, in these cases:
+
+- **The webhook answers 5xx after the message was posted.** A proxy or gateway in front of the chat service can return 502 or 504 after the service has already shown the message. The notify Lambda treats every webhook 5xx as "not posted" and retries the article (see "When an article is not notified"), so the article can be posted again, up to 2 more times. The retry on 5xx is what gets an article through when the service really was unavailable. If you see the same article twice often, check the delivery logs of the webhook or the proxy in front of it.
+- **The webhook does not answer.** When the request was sent but no status came back within 10 seconds, the article is not retried, so it is not posted twice. Its item gets `summary_status` = `failed` with a `failure_reason` that says `the message may have been posted`, and the article may already be in the channel. Before you post such an article by hand, look for it in the channel. If that `failed` status cannot be written either, the notify Lambda fails and the article is retried, so it can be posted twice.
+- **The status after the post is not written.** When the notify Lambda stops right after a post, or the `completed` write keeps failing (the log shows `the completed status could not be written`), the item is left without `completed`, and the article can be posted again.
+- **The stack is deployed again after a destroy, or a notifier is renamed.** The crawler finds the articles of the last 7 days as new and posts them once more; see [Deploying again after destroy](#deploying-again-after-destroy).
 
 ### Alarm notifications (optional)
 Without `alarms`, the stack's CloudWatch alarms have no actions and nobody is told when they go into ALARM. Add `alarms` to `cdk.json` (or to a tenant config file) to send an email, or a message to your own SNS topic, when any of the stack's alarms goes into ALARM and when it returns to OK:
@@ -241,6 +252,8 @@ If the script stops while it waits for the build (you press Ctrl+C, close the te
 
 For manual cleanup: `cdk destroy` or `cdk destroy -c tenant=test`
 
+Do not start another deploy, update or destroy of the same tenant, from `deploy.sh` or the Management Console, before the current build has finished. They share one CodeBuild project per tenant, and a deploy or update rewrites the project's source before it starts its build, so a build started at the same time can run with the source of the other one.
+
 ### What remains after destroy
 
 Deleting the stack does not delete everything. These resources stay in the account and Region.
@@ -275,3 +288,10 @@ aws s3api delete-bucket --bucket wnsn-deploy-<account>-<region>-an --expected-bu
 ```
 
 Delete CDKToolkit only when no other CDK app in the account and Region uses it. The assets bucket is versioned, so delete every object version and delete marker before you delete the bucket (for example, empty it in the S3 console, then delete it). The console's source bucket is not versioned unless you turned versioning on; if you did, its expired zips stay as noncurrent versions (which are charged), and you must delete every version and delete marker before you can delete the bucket. The tables and log groups of other tenants and other stacks may match the same prefixes, so check each name before you delete it.
+
+### Deploying again after destroy
+
+A stack deployed again after a destroy gets a new, empty DynamoDB table (the old table stays but is not used). Its first crawl finds every article of the last 7 days as new, so those articles are posted to the channel once more. This happens once, and no article is lost. Renaming a notifier has the same effect for that notifier, because the stored articles are keyed by notifier name.
+
+- To change settings, update the stack instead of destroying it: run `deploy.sh` again for the same tenant, or click **Update** in the Management Console. An update keeps the table.
+- If you have to destroy and deploy again, tell the channel to expect the articles of the last week again.
