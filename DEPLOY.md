@@ -205,7 +205,7 @@ Without `alarms`, the stack's CloudWatch alarms have no actions and nobody is to
 |---|---|
 | `email` | The stack creates an SNS topic and an email subscription to it. The topic only accepts requests over TLS and only lets CloudWatch alarms of this account publish to it. It is not encrypted at rest: CloudWatch alarms cannot publish to a topic encrypted with the AWS managed key `alias/aws/sns`, and the notifications carry alarm names, states and thresholds only |
 | `topicArn` | An existing SNS standard topic in the stack's Region (for example one that forwards to Slack with Amazon Q Developer in chat applications). The stack only adds it to the alarms' actions and does not change the topic or its policy, so the topic policy must let `cloudwatch.amazonaws.com` publish. Use this for a topic encrypted with a customer managed key; the key policy must also let `cloudwatch.amazonaws.com` use `kms:Decrypt` and `kms:GenerateDataKey*` |
-| `noNewEntriesDays` | Also create an alarm that goes into ALARM when no new article reached the notify Lambda for this many days in a row (1 to 7). It counts the articles of all notifiers of the stack together, so it does not tell which feed stopped. It catches what the crawler alarm cannot: a feed whose updated date is more than 7 days old and is skipped, a moved feed, a disabled schedule rule. A new alarm waits 2 days before it evaluates, so a new stack is not in ALARM before its first crawl. What's New has new articles almost every day; for feeds with quiet weeks, leave it out or use a larger number |
+| `noNewEntriesDays` | Also create an alarm that goes into ALARM when no new article reached the notify Lambda for this many days in a row (1 to 7). It counts the articles of all notifiers of the stack together, so it does not tell which feed stopped. It catches what the crawler alarm cannot: a feed whose articles carry no date and are skipped, a moved feed, a disabled schedule rule. A new alarm waits 2 days before it evaluates, so a new stack is not in ALARM before its first crawl. What's New has new articles almost every day; for feeds with quiet weeks, leave it out or use a larger number |
 
 Set `email` or `topicArn`, not both; `noNewEntriesDays` works with either of them, or alone (the alarm then has no actions). `cdk synth` stops with a message when the value has the wrong shape or the topic is in another Region. With `deploy.sh`, pass `--alarm-email <address>` or `--alarm-topic-arn <ARN>` (the interactive wizard also asks for an email) and optionally `--no-new-entries-days <N>`; the script sends them to the build as `alarms`. Pass the same options on every update: an update without it removes the notifications. The Management Console has an "Alarm notifications" section in the GUI editor, and an update pre-fills it with the setting the stack was deployed with.
 
@@ -224,7 +224,7 @@ aws logs describe-log-groups --log-group-name-prefix WhatsNewSummaryNotifier --q
 For 14 days after an update from an earlier version, older events are still in `/aws/lambda/<stack name>-NotifyNewEntry...` and `/aws/lambda/<stack name>-newsCrawler...`. Select both log groups in Logs Insights to search across the update.
 
 ### When a crawl fails
-The crawler reads every RSS feed of a notifier, then fails when any feed could not be fetched or parsed, has no updated date, or an article could not be written to DynamoDB (an article that is already stored is not a failure). Lambda retries a failed crawl twice, 1 and then 2 more minutes later, and then drops it. The next hourly crawl reads the last 7 days of the feed again, so no article is lost when the problem is fixed within a few days.
+The crawler reads every RSS feed of a notifier, then fails when any feed could not be fetched (including a host that does not answer for 15 seconds) or parsed, or an article could not be written to DynamoDB (an article that is already stored is not a failure). Each article is checked against the 7-day window by its own date (`pubDate`, or Atom `updated`); an article without a readable date is skipped with a `WARNING: RSS` log line and does not fail the crawl. Lambda retries a failed crawl twice, 1 and then 2 more minutes later, and then drops it. The next hourly crawl reads the last 7 days of the feed again, so no article is lost when the problem is fixed within a few days.
 
 The stack's alarm on the crawler's `AsyncEventsDropped` metric goes into ALARM when a crawl is dropped (it has actions only when you set `alarms`). Search the crawler's log group for `ERROR: RSS` to see which feed failed and why. Before this alarm was added, such a crawl ended without an error: if one of your feeds is already broken, the alarm goes into ALARM soon after the update.
 
@@ -252,6 +252,7 @@ Deleting the stack does not delete everything. These resources stay in the accou
 | Older Lambda log groups (3, only for stacks first deployed before the stack created its own log groups) | `/aws/lambda/<stack name>-NotifyNewEntry...`, `-newsCrawler...`, `-LogRetention...` | They were created outside the stack by the earlier `logRetention` setting |
 | CodeBuild log group | `/aws/codebuild/whats-new-summary-notifier[-<tenant>]` | CodeBuild creates it; `deploy.sh` deletes the project but not its logs |
 | CDKToolkit stack and its assets bucket | `CDKToolkit`, `cdk-hnb659fds-assets-<account>-<region>` | Created by `cdk bootstrap` and shared by every CDK app in the account and Region. Deleting CDKToolkit also keeps the bucket (`DELETE_SKIPPED`) |
+| Management Console source bucket (only when you used the [Management Console](CONSOLE.md)) | `wnsn-deploy-<account>-<region>-an` | Shared by every tenant the console deployed in the account and Region. The console's cleanup does not delete it; source zips under `source/` are deleted after 7 days by its lifecycle rule. An empty bucket has no storage charge |
 
 `<stack name>` is `WhatsNewSummaryNotifierStack`, or `WhatsNewSummaryNotifier-<tenant>` for a tenant (long names are shortened in the log group names). To remove them, after the destroy has finished:
 
@@ -265,6 +266,12 @@ aws logs describe-log-groups --log-group-name-prefix WhatsNewSummaryNotifier --q
 aws logs describe-log-groups --log-group-name-prefix /aws/lambda/WhatsNewSummaryNotifier --query 'logGroups[].logGroupName'
 aws logs describe-log-groups --log-group-name-prefix /aws/codebuild/whats-new-summary-notifier --query 'logGroups[].logGroupName'
 aws logs delete-log-group --log-group-name <log group name>
+
+# Management Console source bucket: only when no tenant in this Region was deployed with the console
+aws codebuild list-projects --query "projects[?starts_with(@, 'whats-new-summary-notifier')]"
+aws s3api head-bucket --bucket wnsn-deploy-<account>-<region>-an --expected-bucket-owner <account>
+aws s3 rm s3://wnsn-deploy-<account>-<region>-an/source/ --recursive
+aws s3api delete-bucket --bucket wnsn-deploy-<account>-<region>-an --expected-bucket-owner <account>
 ```
 
-Delete CDKToolkit only when no other CDK app in the account and Region uses it. The assets bucket is versioned, so delete every object version and delete marker before you delete the bucket (for example, empty it in the S3 console, then delete it). The tables and log groups of other tenants and other stacks may match the same prefixes, so check each name before you delete it.
+Delete CDKToolkit only when no other CDK app in the account and Region uses it. The assets bucket is versioned, so delete every object version and delete marker before you delete the bucket (for example, empty it in the S3 console, then delete it). The console's source bucket is not versioned unless you turned versioning on; if you did, its expired zips stay as noncurrent versions (which are charged), and you must delete every version and delete marker before you can delete the bucket. The tables and log groups of other tenants and other stacks may match the same prefixes, so check each name before you delete it.
