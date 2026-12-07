@@ -9,6 +9,7 @@ The Management Console is a local web application for managing Whats New Summary
 - Node.js 22.12+
 - AWS CLI configured with one or more named profiles
 - The profile must have permissions for CloudFormation, Lambda, DynamoDB, SSM, CodeBuild, IAM, S3, and Bedrock
+- To check the models before a deploy ([Model access](#model-access)), the profile calls each model (`bedrock:InvokeModel`) and reads `bedrock:GetFoundationModelAvailability`. To enable a model there, it also needs `bedrock:ListFoundationModelAgreementOffers`, `bedrock:CreateFoundationModelAgreement` and the AWS Marketplace permissions in [Enable the Bedrock models](DEPLOY.md#2-enable-the-bedrock-models)
 
 ## Getting Started
 
@@ -64,6 +65,16 @@ You can also:
 - **📁 Load file** — browse for a tenant JSON file
 - **Drag & drop** a JSON file onto the editor
 
+#### Model access
+
+The models sold through AWS Marketplace must be enabled in the account before the notify Lambda can call them (see [Enable the Bedrock models](DEPLOY.md#2-enable-the-bedrock-models)). The **🔑 Model access** box under the editor checks them the same way `deploy.sh` does, and **🚀 Deploy** and **🔄 Update** stay disabled until every model passes.
+
+- **Check models** calls each model once with the selected profile, in `modelRegion`: the `modelIds` of the editor (or of `cdk.json` when the editor has none) and each notifier's `filter.modelIds`. Each call is a short request billed at the model's normal rate. A model is enabled only when its call succeeds, because `GetFoundationModelAvailability` can report `AVAILABLE` for a model the account has not enabled. If a model has never been called in the account and the profile may subscribe, this call enables it and accepts its license terms, as a first call from the Amazon Bedrock console does.
+- When a model is not enabled yet, the box shows the license terms and pricing. **Enable** stays disabled until you tick the box that you have read the terms and may accept them for your organization. The console then accepts the model's public offer (`CreateFoundationModelAgreement`) with the selected profile and calls the model until it answers. A call can succeed during the first 15 minutes even when the subscription fails later, so choose **Check models** again 15 minutes later to be sure.
+- When the profile cannot use or enable a model, or a model has more than one offer (a private offer), choose **Copy request for your administrator** and give the request to your administrator; it is the same request `deploy.sh` writes. After the models are enabled, choose **Check models** again.
+- When you change the models or the profile, check again. A deploy or update also checks the models before it uploads anything and stops with an error if one cannot be called, so nothing is created. The checked `modelIds` and `modelRegion` are passed to the build.
+- If the profile cannot call the models, tick **Deploy without checking the models** to skip the check, as `deploy.sh --skip-model-check` does.
+
 ### 4. Update Existing Tenant
 
 Click **🔄 Update** on a stack row. The modal pre-fills with the current configuration reconstructed from Lambda environment variables, and the alarm notifications and the log format (`lambdaLogFormat`) read from the stack's CloudFormation template. Edit any field and deploy. Clearing the alarm notifications and deploying removes them. The update stops before any change if the stack no longer exists (scan again) or a webhook SSM parameter it reads is missing.
@@ -111,9 +122,9 @@ Click **📤 Export** to save the stack's configuration as a JSON file to `tenan
 
 The Management Console runs entirely on your local machine:
 
-1. **Express API server** (port 3456) uses your AWS CLI credentials via `fromIni()` to call AWS APIs. It listens on `127.0.0.1` only and accepts requests only from the local UI (port 5173 or 3456 on `localhost` / `127.0.0.1`)
+1. **Express API server** (port 3456) uses your AWS CLI credentials via `fromIni()` to call AWS APIs. It listens on `127.0.0.1` only and accepts requests only from the local UI (port 5173 or 3456 on `localhost` / `127.0.0.1`); requests that the browser marks as sent by another site are refused. The routes that check and enable the models accept only JSON bodies, so another web page cannot start a subscription
 2. **React frontend** (port 5173) proxies API requests to the Express server
-3. **Deploy flow**: Local source code is zipped (excluding `.git`, `node_modules`, etc.) → uploaded to S3 → CodeBuild project created/updated → build started with CDK context as environment variables. Destroy uploads the source the same way before starting its build.
+3. **Deploy flow**: The Bedrock models are checked ([Model access](#model-access)) → Local source code is zipped (excluding `.git`, `node_modules`, etc.) → uploaded to S3 → CodeBuild project created/updated → build started with CDK context as environment variables. Destroy uploads the source the same way before starting its build.
 4. **No data leaves your machine** except AWS API calls to your own account
 
 ## Source Bucket

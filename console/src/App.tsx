@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback, useRef } from 'react';
 import { pollBuild } from './buildPoll';
 
 import { ConsoleNotes, ModeNote, TestNote } from './ConsoleNotes';
+import { ModelAccess } from './ModelAccess';
 
 type Stack = {
   stackName: string; region: string; tenant: string; status: string;
@@ -26,6 +27,16 @@ type BuildInfo = {
   nextToken: string | null;
   mode: DeployMode;
   tenant: string;
+};
+
+// The CDK context a deploy sends: the editor's JSON without tenant and webhookUrl.
+// undefined when the editor is empty, null when its JSON is invalid.
+const contextOf = (json: string): Record<string, unknown> | undefined | null => {
+  if (!json.trim()) return undefined;
+  try {
+    const { tenant: _t, webhookUrl: _w, ...rest } = JSON.parse(json);
+    return rest;
+  } catch { return null; }
 };
 
 const api = (path: string) => fetch(path).then((r) => r.json());
@@ -86,6 +97,8 @@ export function App() {
   const buildRunning = buildInfo?.status === 'IN_PROGRESS';
   const [buildMinimized, setBuildMinimized] = useState(false);
   const [deploying, setDeploying] = useState(false);
+  // From the Model access box: Deploy and Update start only when its check passed
+  const [modelAccess, setModelAccess] = useState({ ready: false, skip: false });
   const [testingStack, setTestingStack] = useState('');
   const logEndRef = useRef<HTMLDivElement>(null);
 
@@ -301,24 +314,18 @@ export function App() {
   const submitDeploy = async () => {
     if (buildRunning) { showToast('Wait for the running build to finish', false); return; }
     setDeploying(true);
-    // Parse config JSON if provided
-    let cdkContext: any = undefined;
-    if (configJson.trim()) {
-      try {
-        const parsed = JSON.parse(configJson);
-        // Extract tenant/webhookUrl from JSON if present, rest goes to cdkContext
-        const { tenant: _t, webhookUrl: _w, ...rest } = parsed;
-        cdkContext = rest;
-      } catch (e) {
-        setConfigError('Invalid JSON');
-        setDeploying(false);
-        return;
-      }
+    // Parse config JSON if provided; tenant/webhookUrl in it are dropped, the rest is the context
+    const cdkContext = contextOf(configJson);
+    if (cdkContext === null) {
+      setConfigError('Invalid JSON');
+      setDeploying(false);
+      return;
     }
+    const skipModelCheck = modelAccess.skip;
     try {
       let result;
       if (deployMode === 'new') {
-        result = await post('/api/deploy', { ...deployForm, cdkContext, profile, region: deployForm.deployRegion || undefined, skipSsm: deployForm.skipSsm, ssmParamName: deployForm.ssmParamName || undefined });
+        result = await post('/api/deploy', { ...deployForm, cdkContext, profile, region: deployForm.deployRegion || undefined, skipSsm: deployForm.skipSsm, ssmParamName: deployForm.ssmParamName || undefined, skipModelCheck });
       } else if (deployMode === 'update' && deployTarget) {
         result = await post('/api/deploy/update', {
           ...deployForm,
@@ -329,6 +336,7 @@ export function App() {
           ssmParamName: deployForm.ssmParamName || undefined,
           cdkContext,
           profile,
+          skipModelCheck,
         });
       } else if (deployMode === 'destroy' && deployTarget) {
         result = await post('/api/deploy/destroy', {
@@ -915,12 +923,16 @@ export function App() {
                     </div>
                   )}
                   {configError && <p className="text-xs text-red-600 mt-1">⚠️ {configError}</p>}
+                  {contextOf(configJson) !== null && (
+                    <ModelAccess profile={profile} cdkContext={contextOf(configJson)}
+                      onReady={(ready, skip) => setModelAccess({ ready, skip })} />
+                  )}
                 </>
               )}
             </div>
             <div className="px-6 py-4 border-t border-gray-200 flex justify-end gap-3 shrink-0">
               <button onClick={() => setDeployMode(null)} className="px-4 py-2 text-sm border border-gray-300 rounded-md hover:bg-gray-50">Cancel</button>
-              <button onClick={submitDeploy} disabled={deploying || buildRunning || (deployMode === 'new' && !deployForm.skipSsm && !deployForm.webhookUrl && !configJson.trim()) || (deployMode === 'new' && deployForm.skipSsm && !deployForm.ssmParamName) || (deployMode === 'destroy' && destroyConfirm !== (deployTarget?.tenant === '(default)' ? 'default' : deployTarget?.tenant))}
+              <button onClick={submitDeploy} disabled={deploying || buildRunning || (deployMode !== 'destroy' && (!modelAccess.ready || contextOf(configJson) === null)) || (deployMode === 'new' && !deployForm.skipSsm && !deployForm.webhookUrl && !configJson.trim()) || (deployMode === 'new' && deployForm.skipSsm && !deployForm.ssmParamName) || (deployMode === 'destroy' && destroyConfirm !== (deployTarget?.tenant === '(default)' ? 'default' : deployTarget?.tenant))}
                 className={`px-4 py-2 text-sm text-white rounded-md disabled:opacity-50 disabled:cursor-not-allowed ${deployMode === 'destroy' ? 'bg-red-600 hover:bg-red-700' : 'bg-blue-600 hover:bg-blue-700'}`}>
                 {deploying ? '⏳ Starting...' : deployMode === 'destroy' ? '🗑️ Destroy' : deployMode === 'update' ? '🔄 Update' : '🚀 Deploy'}
               </button>
