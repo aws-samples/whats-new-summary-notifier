@@ -27,7 +27,7 @@ Google Chat support is a preview and has not been tested against a real Google C
 
 The default models (`modelIds` in `cdk.json`) are sold through AWS Marketplace. The first call to such a model in an AWS account subscribes the account to it, and the caller needs the `aws-marketplace:Subscribe`, `aws-marketplace:Unsubscribe` and `aws-marketplace:ViewSubscriptions` permissions. The account also needs a valid payment method for AWS Marketplace purchases. The notify Lambda's role does not have these permissions, so when a model is not enabled yet, its calls fail with `AccessDeniedException` (a few calls can succeed during the first 15 minutes, while the subscription is being set up). The notify Lambda then summarizes with the next model in `modelIds`; when no model in the list can be called, the articles are not posted. Calling a model for the first time also accepts its license terms ([Serverless Third-Party Model License Agreements](https://aws.amazon.com/legal/bedrock/third-party-models/)). You pay only for what you use. See [Request access to models](https://docs.aws.amazon.com/bedrock/latest/userguide/model-access.html) for details.
 
-Before you deploy with the Management Console or `cdk deploy`, enable each model once with a user or role that has those permissions (for example, one with the `AmazonBedrockFullAccess` policy), in the Region set in `modelRegion` (default `us-east-1`), in one of these ways. `deploy.sh` does this step for you (see [deploy.sh checks the models first](#deploysh-checks-the-models-first)).
+`deploy.sh` and the Management Console check every model before a deploy and can enable it for you (see [deploy.sh checks the models first](#deploysh-checks-the-models-first) and [Model access](CONSOLE.md#model-access)). Before you deploy with `cdk deploy`, which does not check them, enable each model once with a user or role that has those permissions (for example, one with the `AmazonBedrockFullAccess` policy), in the Region set in `modelRegion` (default `us-east-1`), in one of these ways.
 
 - In the Amazon Bedrock console, choose **Model catalog**, choose the model, open it in the playground and send one message.
 - Or run these AWS CLI commands (version 2.27.42 or later). The list is the default `modelIds`; change it if you changed `modelIds`.
@@ -48,11 +48,11 @@ Before you deploy with the Management Console or `cdk deploy`, enable each model
 
   The second loop calls each model once (a short request, billed at the model's normal rate). A model is enabled when its call succeeds. If a call fails with `AccessDeniedException`, wait two minutes and run the second loop again. Do not wait for `get-foundation-model-availability` to report `AVAILABLE` instead: it can report `AVAILABLE` for a model that the account has not enabled. A call can also succeed during the first 15 minutes even when the subscription fails later, so run the second loop again 15 minutes later to be sure. These commands accept the public offer. If your organization has a private offer for a model, ask your administrator instead (see [For administrators](#for-administrators)).
 
-In the agreement commands, use the model ID without the `global.` or `us.` prefix; call the model with the ID in `modelIds`. Enable every model in `modelIds`, not only the first one. When a call fails, for example with throttling or `AccessDeniedException`, the notify Lambda moves on to the next model, so one model that is not enabled does not stop the summaries while another works. It still adds one failed call to every article that reaches that model, and the summaries come from a model later in the list than you chose, so check the models before you deploy (`deploy.sh` does it for you) instead of relying on the fallback. Also enable the models in each notifier's `filter.modelIds`: when they cannot be called, the `topics` check fails and every article is posted. Anthropic models earlier than Claude Opus 4.7 (for example, Claude Haiku 4.5) also need the first-time use form, submitted once from the model catalog. After a model is enabled, the notify Lambda can call it without Marketplace permissions.
+In the agreement commands, use the model ID without the `global.` or `us.` prefix; call the model with the ID in `modelIds`. Enable every model in `modelIds`, not only the first one. When a call fails, for example with throttling or `AccessDeniedException`, the notify Lambda moves on to the next model, so one model that is not enabled does not stop the summaries while another works. It still adds one failed call to every article that reaches that model, and the summaries come from a model later in the list than you chose, so check the models before you deploy (`deploy.sh` and the Management Console do it for you) instead of relying on the fallback. Also enable the models in each notifier's `filter.modelIds` (`deploy.sh` and the Management Console check them too): when they cannot be called, the `topics` check fails and every article is posted. Anthropic models earlier than Claude Opus 4.7 (for example, Claude Haiku 4.5) also need the first-time use form, submitted once from the model catalog. After a model is enabled, the notify Lambda can call it without Marketplace permissions.
 
 #### deploy.sh checks the models first
 
-`deploy.sh` checks every model it deploys (`modelIds` in `cdk.json`, or `--model-ids`) before it creates anything, by calling each model once with your credentials (a short request, billed at the model's normal rate). It passes the checked list to the build, so the deployed models are the checked ones. If a model has never been called in the account and your credentials may subscribe, this first call enables it and accepts its license terms, as a first call from the Amazon Bedrock console does; `--skip-model-check` skips the check.
+`deploy.sh` checks every model it deploys (`modelIds` in `cdk.json`, or `--model-ids`, and each notifier's `filter.modelIds`) before it creates anything, by calling each model once with your credentials (a short request, billed at the model's normal rate). It passes the checked list to the build, so the deployed models are the checked ones. If a model has never been called in the account and your credentials may subscribe, this first call enables it and accepts its license terms, as a first call from the Amazon Bedrock console does; `--skip-model-check` skips the check.
 
 When a model is not enabled yet, `deploy.sh` shows the license terms and asks you to type `accept`; in non-interactive mode it enables the models only with `--accept-model-terms` and otherwise stops with exit code 3. It enables a model with its public offer and calls it again to confirm. When your credentials cannot subscribe, or a model has more than one offer (a private offer), it stops with exit code 4 and writes `model-access-request-<account>-<date>.md` for your administrator. After the administrator has enabled the models, run `bash deploy.sh --check-models-only` with the same options, then deploy. A call can succeed during the first 15 minutes even when the subscription fails later, so after a model is enabled, run `--check-models-only` again 15 minutes later to be sure. Enabling a model needs AWS CLI 2.27.42 or later (exit code 5 otherwise).
 
@@ -185,6 +185,8 @@ npm run dev:console
 
 The Management Console supports deploying, updating, and destroying tenants with a visual configuration editor, Bedrock model suggestions, and real-time build monitoring. It deploys from your local source code (no need to push to GitHub first).
 
+Before a deploy or update starts, the console checks every model the same way `deploy.sh` does, and enables a model that is not enabled yet only after you tick the consent box. See [Model access](CONSOLE.md#model-access).
+
 ## Manual Deploy (Advanced)
 
 For local deployment without CodeBuild.
@@ -199,6 +201,8 @@ cdk deploy
 ```
 
 For multi-tenant: `cdk deploy -c tenant=test`
+
+`cdk deploy` does not check the Bedrock models. Enable them first as described in [Enable the Bedrock models](#2-enable-the-bedrock-models).
 
 ## Configuration Reference
 
