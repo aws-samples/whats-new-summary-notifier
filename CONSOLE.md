@@ -77,7 +77,8 @@ When a deploy/update/destroy is triggered, a build console panel appears at the 
 - Status badge: 🔵 IN_PROGRESS / 🟢 SUCCEEDED / 🔴 FAILED
 - **Minimizable** — click the header bar or ▼/▲ button
 - **Persistent** — build state is saved to localStorage and survives page refresh
-- On success: stack list auto-refreshes; on destroy success: resources are cleaned up
+- On success: stack list auto-refreshes; on destroy success: resources are cleaned up, and a failed cleanup is shown as an error
+- One build at a time: while a build runs, **Deploy New Tenant**, **Update**, and **Destroy** are disabled
 
 ### 7. Test (Invoke Crawler)
 
