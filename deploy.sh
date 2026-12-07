@@ -37,27 +37,7 @@ ALARM_EMAIL=""
 ALARM_TOPIC_ARN=""
 NO_NEW_ENTRIES_DAYS=""
 
-#-----------------------------------------------------------------------------
-# Parse CLI arguments
-#-----------------------------------------------------------------------------
-while [[ $# -gt 0 ]]; do
-  case $1 in
-    --tenant)         TENANT="$2"; shift 2 ;;
-    --destination)    DESTINATION="$2"; shift 2 ;;
-    --language)       LANGUAGE="$2"; shift 2 ;;
-    --webhook-url)    WEBHOOK_URL="$2"; shift 2 ;;
-    --ssm-param)      SSM_PARAM_NAME="$2"; shift 2 ;;
-    --config)         CONFIG_FILE="$2"; shift 2 ;;
-    --alarm-email)    ALARM_EMAIL="$2"; shift 2 ;;
-    --alarm-topic-arn) ALARM_TOPIC_ARN="$2"; shift 2 ;;
-    --no-new-entries-days) NO_NEW_ENTRIES_DAYS="$2"; shift 2 ;;
-    --destroy)        DESTROY=true; shift ;;
-    --non-interactive) NON_INTERACTIVE=true; shift ;;
-    -h|--help)        usage; exit 0 ;;
-    *)                echo "Unknown option: $1"; exit 1 ;;
-  esac
-done
-
+# Defined before the argument loop below: -h calls it there.
 usage() {
   cat <<'EOF'
 Usage: bash deploy.sh [OPTIONS]
@@ -82,6 +62,27 @@ Options:
   -h, --help            Show this help
 EOF
 }
+
+#-----------------------------------------------------------------------------
+# Parse CLI arguments
+#-----------------------------------------------------------------------------
+while [[ $# -gt 0 ]]; do
+  case $1 in
+    --tenant)         TENANT="$2"; shift 2 ;;
+    --destination)    DESTINATION="$2"; shift 2 ;;
+    --language)       LANGUAGE="$2"; shift 2 ;;
+    --webhook-url)    WEBHOOK_URL="$2"; shift 2 ;;
+    --ssm-param)      SSM_PARAM_NAME="$2"; shift 2 ;;
+    --config)         CONFIG_FILE="$2"; shift 2 ;;
+    --alarm-email)    ALARM_EMAIL="$2"; shift 2 ;;
+    --alarm-topic-arn) ALARM_TOPIC_ARN="$2"; shift 2 ;;
+    --no-new-entries-days) NO_NEW_ENTRIES_DAYS="$2"; shift 2 ;;
+    --destroy)        DESTROY=true; shift ;;
+    --non-interactive) NON_INTERACTIVE=true; shift ;;
+    -h|--help)        usage; exit 0 ;;
+    *)                echo "Unknown option: $1"; exit 1 ;;
+  esac
+done
 
 #-----------------------------------------------------------------------------
 # Interactive prompts

@@ -30,14 +30,33 @@ MODEL_REGION = os.environ["MODEL_REGION"]
 NOTIFIERS = json.loads(os.environ["NOTIFIERS"])
 SUMMARIZERS = json.loads(os.environ["SUMMARIZERS"])
 
+# DynamoDB answers in milliseconds; short timeouts keep a stuck call from running into the
+# Lambda timeout. One call takes at most DDB_CALL_MAX_MS with its retries.
+DDB_CONNECT_TIMEOUT_SEC = 2
+DDB_READ_TIMEOUT_SEC = 3
+DDB_MAX_ATTEMPTS = 3
+DDB_CALL_MAX_MS = DDB_MAX_ATTEMPTS * (DDB_CONNECT_TIMEOUT_SEC + DDB_READ_TIMEOUT_SEC) * 1000 + 3_000  # + backoff
+ddb_config = Config(
+    connect_timeout=DDB_CONNECT_TIMEOUT_SEC,
+    read_timeout=DDB_READ_TIMEOUT_SEC,
+    retries={"max_attempts": DDB_MAX_ATTEMPTS, "mode": "standard"},
+)
+# A model call can take tens of seconds; one attempt fits well inside the 180-second Lambda timeout
+BEDROCK_CONNECT_TIMEOUT_SEC = 5
+BEDROCK_READ_TIMEOUT_SEC = 60
+
 ssm = boto3.client("ssm")
-ddb = boto3.resource("dynamodb")
+ddb = boto3.resource("dynamodb", config=ddb_config)
 ddb_table = ddb.Table(os.environ["DDB_TABLE_NAME"])
 
 WEBHOOK_TIMEOUT_SEC = 10  # per connect and per read
 # Do not start a post with less time left than this: a Lambda timeout after the post
-# would make the event source retry the record and post the article twice.
-MIN_POST_TIME_MS = 30_000
+# would make the event source retry the record and post the article twice. It covers the
+# post (connect and read) and one completed write with its retries, with a few seconds to spare.
+MIN_POST_TIME_MS = 45_000
+# Tries of the completed write after a post. Another try starts only while it can finish
+# before the Lambda timeout.
+COMPLETED_WRITE_TRIES = 3
 # AWS error codes that a later attempt may not hit
 RETRYABLE_ERROR_CODES = {
     "ThrottlingException",
@@ -146,21 +165,76 @@ def post_to_webhook(url, data):
             logger.warning(f"Posted, but the response body could not be read: {error!r}")
 
 
-def mark_failed(item, reason):
-    """Record that the article was not notified and why, so a person can find it"""
-    reason = reason[:MAX_REASON_CHARS]
-    count("Failed")
-    logger.error(f"{item['rss_link']} is not notified: {reason}")
+def is_condition_failed(error):
+    """True when a conditional write failed because the item no longer exists"""
+    return isinstance(error, ClientError) and error.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException"
+
+
+def write_status(item, update_expression, values):
+    """Write a status to the item; True when written, False when the item no longer exists
+
+    Any other failure is raised, so the event source retries the record instead of leaving
+    the article without a status.
+    """
     try:
         ddb_table.update_item(
             Key={"url": item["rss_link"], "notifier_name": item["rss_notifier_name"]},
-            UpdateExpression="SET summary_status = :st, failure_reason = :r",
+            UpdateExpression=update_expression,
             ConditionExpression="attribute_exists(#url)",
             ExpressionAttributeNames={"#url": "url"},
-            ExpressionAttributeValues={":st": "failed", ":r": reason},
+            ExpressionAttributeValues=values,
         )
-    except Exception as e:  # noqa: BLE001 - the status is informational
-        logger.error(f"Failed to write the failed status to DDB: {e}")
+    except ClientError as error:
+        if is_condition_failed(error):
+            logger.info(f"skip the status write for {item['rss_link']}: the item no longer exists")
+            return False
+        raise
+    return True
+
+
+def mark_failed(item, reason):
+    """Record that the article was not notified and why, so a person can find it
+
+    Raises the write's error, so the event source retries the record.
+    """
+    reason = reason[:MAX_REASON_CHARS]
+    logger.error(f"{item['rss_link']} is not notified: {reason}")
+    write_status(item, "SET summary_status = :st, failure_reason = :r", {":st": "failed", ":r": reason})
+    # Counted after the write: a failed write retries the record, which would count it again
+    count("Failed")
+
+
+def time_left_ms(context):
+    """Milliseconds left in this invocation, or None without a Lambda context"""
+    return None if context is None else context.get_remaining_time_in_millis()
+
+
+def write_completed(item, record, context):
+    """Write the completed status after the post, trying again while there is time
+
+    Never raises: the article was posted, and a retry of the record would post it again.
+    """
+    for attempt in range(1, COMPLETED_WRITE_TRIES + 1):
+        try:
+            write_status(
+                item,
+                "SET summary = :s, detail = :d, summary_status = :st, summary_source = :src, model_id = :m, "
+                "latency_sec = :l, input_tokens = :it, output_tokens = :ot REMOVE pending, failure_reason",
+                {
+                    ":s": record["summary"], ":d": record["detail"], ":st": "completed", ":src": record["summary_source"],
+                    ":m": record["model_id"], ":l": record["latency_sec"],
+                    ":it": record["input_tokens"], ":ot": record["output_tokens"],
+                },
+            )
+            return
+        except Exception as e:  # noqa: BLE001 - the article was posted; see the docstring
+            left = time_left_ms(context)
+            if attempt < COMPLETED_WRITE_TRIES and (left is None or left > DDB_CALL_MAX_MS + 2_000):
+                logger.warning(f"Failed to write the completed status to DDB ({e!r}), trying again")
+                time.sleep(1)
+                continue
+            logger.error(f"{item['rss_link']} was posted, but the completed status could not be written: {e!r}")
+            return
 
 
 def start_attempt(item):
@@ -234,6 +308,8 @@ def get_bedrock_client(
 
     retry_config = Config(
         region_name=target_region,
+        connect_timeout=BEDROCK_CONNECT_TIMEOUT_SEC,
+        read_timeout=BEDROCK_READ_TIMEOUT_SEC,
         retries={
             "max_attempts": 10,
             "mode": "standard",
@@ -488,17 +564,8 @@ def push_notification(item_list, context=None, pending=None):
                 relevant = judge_relevance(content, topics, notifier_filter(notifier, "modelIds") or MODEL_IDS)
                 if relevant is False:
                     logger.info(f"skip {item_url}: not about the notifier's topics")
+                    write_status(item, "SET summary_status = :st", {":st": "filtered"})
                     count("Filtered")
-                    try:
-                        ddb_table.update_item(
-                            Key={"url": item["rss_link"], "notifier_name": item["rss_notifier_name"]},
-                            UpdateExpression="SET summary_status = :st",
-                            ConditionExpression="attribute_exists(#url)",
-                            ExpressionAttributeNames={"#url": "url"},
-                            ExpressionAttributeValues={":st": "filtered"},
-                        )
-                    except Exception as e:  # noqa: BLE001 - the status is informational
-                        logger.error(f"Failed to write the filtered status to DDB: {e}")
                     continue
 
             # Summarize the blog
@@ -524,27 +591,15 @@ def push_notification(item_list, context=None, pending=None):
             msg = item
 
         encoded_msg = json.dumps(msg).encode("utf-8")
-        if context is not None and context.get_remaining_time_in_millis() < MIN_POST_TIME_MS:
+        left = time_left_ms(context)
+        if left is not None and left < MIN_POST_TIME_MS:
             raise RetryableError("not enough time left in this invocation to post")
         logger.info(f"push_msg:{item}")
         post_to_webhook(app_webhook_url, encoded_msg)
         count("Notified")
 
         # Posted. Nothing below may raise: a retry would post the article again.
-        try:
-            ddb_table.update_item(
-                Key={"url": item["rss_link"], "notifier_name": item["rss_notifier_name"]},
-                UpdateExpression="SET summary = :s, detail = :d, summary_status = :st, summary_source = :src, model_id = :m, latency_sec = :l, input_tokens = :it, output_tokens = :ot REMOVE pending",
-                ConditionExpression="attribute_exists(#url)",
-                ExpressionAttributeNames={"#url": "url"},
-                ExpressionAttributeValues={
-                    ":s": record["summary"], ":d": record["detail"], ":st": "completed", ":src": record["summary_source"],
-                    ":m": record["model_id"], ":l": record["latency_sec"],
-                    ":it": record["input_tokens"], ":ot": record["output_tokens"],
-                },
-            )
-        except Exception as e:  # noqa: BLE001 - the article was posted; the summary is informational
-            logger.error(f"Failed to write summary to DDB: {e}")
+        write_completed(item, record, context)
         time.sleep(0.5)
 
 
@@ -717,7 +772,9 @@ def handler(event, context):
     A failure a retry may fix is raised, so the event source retries the record (2 times, then
     the record goes to the failure queue). On the last attempt the item also gets
     summary_status=failed with a "retries exhausted" failure_reason. Any other failure is written
-    to the item as summary_status=failed with a failure_reason, and the record is finished. The
+    to the item as summary_status=failed with a failure_reason, and the record is finished. When
+    the failed or filtered status cannot be written, the write's error is raised, so the record
+    is retried rather than left without a status. The
     event source sends one record per invocation (batchSize 1), so a retry never posts another
     article again.
 
@@ -739,11 +796,12 @@ def handler(event, context):
             push_notification([item], context, stored.get("pending"))
         except Exception as error:  # classify every failure
             if is_retryable(error):
+                logger.warning(f"Retry later: {item['rss_link']}: {error!r}")
                 if attempts >= MAX_ATTEMPTS:
                     mark_failed(item, f"retries exhausted: {type(error).__name__}: {error}")
-                logger.warning(f"Retry later: {item['rss_link']}: {error!r}")
                 raise
             logger.exception(f"Failed to notify {item['rss_link']}")
+            # A failed write raises here, so the event source retries the record
             mark_failed(item, f"{type(error).__name__}: {error}")
         finally:
             emit_metrics()

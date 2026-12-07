@@ -37,6 +37,8 @@ Each discovered stack shows:
 
 Click **+ Deploy New Tenant** in the header to open the deploy modal.
 
+Deploy, update, and destroy stop with an error while another build of the same tenant runs, including one started by `deploy.sh`.
+
 **Basic fields:**
 - **Tenant Name** — leave empty for default stack
 - **Deploy Region** — select from dropdown or use profile default
@@ -64,11 +66,11 @@ You can also:
 
 ### 4. Update Existing Tenant
 
-Click **🔄 Update** on a stack row. The modal pre-fills with the current configuration reconstructed from Lambda environment variables, and the alarm notifications read from the stack's CloudFormation template. Edit any field and deploy. Clearing the alarm notifications and deploying removes them.
+Click **🔄 Update** on a stack row. The modal pre-fills with the current configuration reconstructed from Lambda environment variables, and the alarm notifications read from the stack's CloudFormation template. Edit any field and deploy. Clearing the alarm notifications and deploying removes them. The update stops before any change if the stack no longer exists (scan again) or a webhook SSM parameter it reads is missing.
 
 ### 5. Destroy Tenant
 
-Click **🗑️ Destroy** on a stack row. A confirmation dialog requires you to type the tenant name exactly. After the destroy build succeeds, the CodeBuild project, IAM role, and SSM parameter are automatically cleaned up. The stack's DynamoDB table and log groups, the CodeBuild log group and CDKToolkit stay; see [What remains after destroy](DEPLOY.md#what-remains-after-destroy).
+Click **🗑 Destroy** on a stack row. A confirmation dialog requires you to type the tenant name exactly. After the destroy build succeeds, the CodeBuild project, IAM role, and SSM parameter are automatically cleaned up. The cleanup deletes nothing while a build of the tenant runs or its stack exists, and keeps the SSM parameter if another stack in the Region reads it. The stack's DynamoDB table and log groups, the CodeBuild log group, CDKToolkit and the console's [source bucket](#source-bucket) stay; see [What remains after destroy](DEPLOY.md#what-remains-after-destroy).
 
 ### 6. Build Console
 
@@ -77,11 +79,12 @@ When a deploy/update/destroy is triggered, a build console panel appears at the 
 - Status badge: 🔵 IN_PROGRESS / 🟢 SUCCEEDED / 🔴 FAILED
 - **Minimizable** — click the header bar or ▼/▲ button
 - **Persistent** — build state is saved to localStorage and survives page refresh
-- On success: stack list auto-refreshes; on destroy success: resources are cleaned up
+- On success: stack list auto-refreshes; on destroy success: resources are cleaned up, and a failed cleanup is shown as an error
+- One build at a time: while a build runs, **Deploy New Tenant**, **Update**, and **Destroy** are disabled
 
 ### 7. Test (Invoke Crawler)
 
-Click **▶️ Test** on a stack row to manually trigger the RSS crawler Lambda. A browser confirmation dialog appears first. The crawler is invoked once per notifier with the same payload as EventBridge, triggering the full pipeline: RSS fetch → DynamoDB write → Bedrock summarization → Webhook notification.
+Click **▶️ Test** on a stack row to manually trigger the RSS crawler Lambda. A browser confirmation dialog appears first. The crawler is invoked once per notifier with the same payload as EventBridge, triggering the full pipeline: RSS fetch → DynamoDB write → Bedrock summarization → Webhook notification. If the crawler raises an error for a notifier (for example, a feed that cannot be read), the Test shows it as failed with the error message.
 
 ### 8. DynamoDB Preview
 
@@ -139,3 +142,10 @@ When deploying via the Management Console:
 1. GUI/JSON editor values are written to a temp config file
 2. Passed to CDK via `-c config=/tmp/cdk-context-config.json`
 3. Config file values **override** `cdk.json` defaults
+
+## Known limitations
+
+- **Use the console in one browser tab.** All tabs save the build panel under one localStorage key. When you start builds in two tabs and reload one of them, that tab shows the build of the other tab instead of its own. Close the other tabs before you deploy, update or destroy.
+- **One build per tenant at a time.** A deploy, update and destroy of a tenant use the same CodeBuild project, and a deploy or update rewrites the project's source before it starts its build. Wait until the build of a tenant has finished before you start another deploy, update or destroy of the same tenant, from the console or from `deploy.sh`; otherwise a build can run with the source of the other one. See [Destroy](DEPLOY.md#destroy).
+- **Deploy a new tenant once, and wait.** The first deploy of a tenant creates its IAM role and waits 10 seconds for the role to become usable. A second deploy of the same new tenant started in those seconds does not wait, and its build can fail to start with an error message. Wait a few seconds and deploy again.
+- **Test marks only the last stack.** The **▶️ Test** button shows ⏳ and is disabled only for the stack you clicked last. When you click **▶️ Test** on another stack, the first stack's button is enabled again while its crawl may still be running, and clicking it starts another crawl. The extra crawl does not post anything twice, because articles that are already stored are not written again. Wait for the result of one Test before you start another.

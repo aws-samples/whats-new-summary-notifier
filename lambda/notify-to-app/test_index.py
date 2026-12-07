@@ -611,8 +611,10 @@ class TestHandlerFailures:
     """The handler re-raises only failures before the post that a retry may fix."""
 
     def _run(self, monkeypatch, summarize_error=None, post_error=None, update_error=None, content="body",
-             remaining_ms=None, stored=None, pending_error=None):
+             remaining_ms=None, stored=None, pending_error=None, write_errors=None, topics=None, relevant=None):
         events, updates, saved = [], [], []
+        # Errors a status write raises, by status, in order; a status not listed is written
+        write_errors = {k: list(v) for k, v in (write_errors or {}).items()}
         # The item as start_attempt reads it back; None means the item no longer exists
         stored = {"notify_attempts": 1} if stored is None else stored
 
@@ -627,7 +629,10 @@ class TestHandlerFailures:
                 return b"ok"
 
         notifier = {"destination": "slack", "summarizerName": "TestSummarizer", "webhookUrlParameterName": "/p"}
+        if topics is not None:
+            notifier["filter"] = {"topics": topics}
         monkeypatch.setattr(index, "NOTIFIERS", {"N": notifier})
+        monkeypatch.setattr(index, "judge_relevance", lambda *a: events.append("judge") or relevant)
         ssm = MagicMock()
         ssm.get_parameter.return_value = {"Parameter": {"Value": "https://hooks.example.com/x"}}
         monkeypatch.setattr(index, "ssm", ssm)
@@ -651,6 +656,8 @@ class TestHandlerFailures:
             updates.append(kw)
             if update_error is not None and status == "completed":
                 raise update_error
+            if write_errors.get(status):
+                raise write_errors[status].pop(0)
 
         table = MagicMock()
         table.update_item.side_effect = fake_update
@@ -678,7 +685,10 @@ class TestHandlerFailures:
         context = None
         if remaining_ms is not None:
             context = MagicMock()
-            context.get_remaining_time_in_millis.return_value = remaining_ms
+            if isinstance(remaining_ms, list):
+                context.get_remaining_time_in_millis.side_effect = remaining_ms
+            else:
+                context.get_remaining_time_in_millis.return_value = remaining_ms
         self.saved = saved
         try:
             index.handler({"Records": [{"eventName": "INSERT", "dynamodb": {"NewImage": image}}]}, context)
@@ -745,7 +755,51 @@ class TestHandlerFailures:
         # A retryable error after a successful post must not make the event source post again
         events, _, error = self._run(monkeypatch, update_error=_FakeClientError("ThrottlingException"))
         assert error is None
-        assert events == ["fetch", "summarize", "save pending", f"post timeout={index.WEBHOOK_TIMEOUT_SEC}", "write completed"]
+        post = f"post timeout={index.WEBHOOK_TIMEOUT_SEC}"
+        assert events == ["fetch", "summarize", "save pending", post] + ["write completed"] * index.COMPLETED_WRITE_TRIES
+
+    def test_a_failed_completed_write_is_tried_again(self, monkeypatch):
+        events, updates, error = self._run(monkeypatch, remaining_ms=170_000,
+                                           write_errors={"completed": [_FakeClientError("ThrottlingException")]})
+        assert error is None
+        assert events[-2:] == ["write completed", "write completed"] and len(updates) == 2
+
+    def test_the_completed_write_is_not_tried_again_without_time(self, monkeypatch):
+        # Another try could run into the Lambda timeout, and the retry would post again
+        events, _, error = self._run(monkeypatch, remaining_ms=[index.MIN_POST_TIME_MS, index.DDB_CALL_MAX_MS],
+                                     write_errors={"completed": [_FakeClientError("ThrottlingException")]})
+        assert error is None and events.count("write completed") == 1
+
+    def test_completed_removes_an_earlier_failure_reason(self, monkeypatch):
+        _, updates, _ = self._run(monkeypatch)
+        assert updates[-1]["UpdateExpression"].endswith(" REMOVE pending, failure_reason")
+
+    def test_a_failed_write_of_the_failed_status_is_retried(self, monkeypatch):
+        events, _, error = self._run(monkeypatch, content=None,
+                                     write_errors={"failed": [_FakeClientError("ThrottlingException")]})
+        # The event source retries the record instead of leaving the article without a status
+        assert isinstance(error, _FakeClientError) and events == ["fetch", "write failed"]
+
+    def test_a_failed_write_after_a_webhook_4xx_is_retried(self, monkeypatch):
+        _, _, error = self._run(monkeypatch, post_error=_http_error(400),
+                                write_errors={"failed": [_FakeClientError("InternalServerError", 500)]})
+        assert isinstance(error, _FakeClientError)
+
+    def test_the_failed_status_of_a_missing_item_is_not_retried(self, monkeypatch):
+        _, _, error = self._run(monkeypatch, content=None,
+                                write_errors={"failed": [_FakeClientError("ConditionalCheckFailedException", 400)]})
+        assert error is None
+
+    def test_a_failed_write_of_the_filtered_status_is_retried(self, monkeypatch):
+        events, _, error = self._run(monkeypatch, topics=["AI"], relevant=False,
+                                     write_errors={"filtered": [_FakeClientError("ThrottlingException")]})
+        assert isinstance(error, _FakeClientError)
+        assert events == ["fetch", "judge", "write filtered"] and "post" not in " ".join(events)
+
+    def test_the_last_attempt_raises_when_the_failed_status_cannot_be_written(self, monkeypatch):
+        _, _, error = self._run(monkeypatch, post_error=_http_error(503), stored={"notify_attempts": index.MAX_ATTEMPTS},
+                                write_errors={"failed": [_FakeClientError("ThrottlingException")]})
+        assert isinstance(error, _FakeClientError)
 
     def test_too_little_time_left_is_retried_before_the_post(self, monkeypatch):
         events, updates, error = self._run(monkeypatch, remaining_ms=index.MIN_POST_TIME_MS - 1)
@@ -774,7 +828,7 @@ class TestHandlerFailures:
         assert error is None
         assert events.index("save pending") < events.index(f"post timeout={index.WEBHOOK_TIMEOUT_SEC}")
         assert self.saved[0]["summary"] == "sum" and self.saved[0]["latency_sec"] == "1"
-        assert updates[-1]["UpdateExpression"].endswith(" REMOVE pending")
+        assert updates[-1]["UpdateExpression"].endswith(" REMOVE pending, failure_reason")
 
     def test_retry_posts_the_saved_summary_without_fetching_or_summarizing(self, monkeypatch):
         events, updates, error = self._run(monkeypatch, stored={"notify_attempts": 2, "pending": _PENDING})
@@ -802,6 +856,21 @@ class TestHandlerFailures:
         _, updates, error = self._run(monkeypatch, post_error=_http_error(503),
                                       stored={"notify_attempts": index.MAX_ATTEMPTS - 1})
         assert isinstance(error, urllib.error.HTTPError) and updates == []
+
+
+class TestClientTimeouts:
+    def test_one_dynamodb_call_and_the_post_fit_in_the_time_kept_for_the_post(self):
+        post_ms = 2 * index.WEBHOOK_TIMEOUT_SEC * 1000  # connect and read
+        assert post_ms + index.DDB_CALL_MAX_MS < index.MIN_POST_TIME_MS
+        assert index.BEDROCK_CONNECT_TIMEOUT_SEC + index.BEDROCK_READ_TIMEOUT_SEC < 180
+
+    def test_the_bedrock_client_gets_connect_and_read_timeouts(self, monkeypatch):
+        config = MagicMock()
+        monkeypatch.setattr(index, "Config", config)
+        index.get_bedrock_client(region="us-east-1")
+        kwargs = config.call_args.kwargs
+        assert kwargs["connect_timeout"] == index.BEDROCK_CONNECT_TIMEOUT_SEC
+        assert kwargs["read_timeout"] == index.BEDROCK_READ_TIMEOUT_SEC
 
 
 class TestPostToWebhook:
@@ -872,6 +941,15 @@ class TestMetrics:
         counts = self._handler_counts(monkeypatch, capsys, post_error=_http_error(503),
                                       stored={"notify_attempts": index.MAX_ATTEMPTS})
         assert counts["Failed"] == 1
+
+    @pytest.mark.parametrize("kwargs", [
+        {"content": None, "write_errors": {"failed": [_FakeClientError("ThrottlingException")]}},
+        {"topics": ["AI"], "relevant": False, "write_errors": {"filtered": [_FakeClientError("ThrottlingException")]}},
+    ])
+    def test_a_status_write_that_fails_counts_no_outcome(self, monkeypatch, capsys, kwargs):
+        # The record is retried, and the retry counts the outcome once
+        counts = self._handler_counts(monkeypatch, capsys, **kwargs)
+        assert counts["Failed"] == counts["Filtered"] == counts["Notified"] == 0
 
     def test_a_duplicate_delivery_counts_nothing(self, monkeypatch, capsys):
         counts = self._handler_counts(monkeypatch, capsys, stored={"notify_attempts": 2, "summary_status": "completed"})

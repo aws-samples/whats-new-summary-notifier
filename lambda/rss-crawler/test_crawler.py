@@ -1,8 +1,10 @@
 """Tests for rss-crawler Lambda function."""
 
+import datetime
 import importlib.util
 import logging
 import os
+import socket
 import sys
 from typing import ClassVar
 from unittest.mock import MagicMock
@@ -246,9 +248,24 @@ class TestCrawlFailures:
         with pytest.raises(crawler.CrawlError, match="1 RSS feed\\(s\\) of N failed: broken"):
             self._run(monkeypatch, {"broken": broken})
 
-    def test_a_feed_without_an_updated_date_fails_the_crawl(self, monkeypatch):
-        with pytest.raises(crawler.CrawlError, match="nodate"):
-            self._run(monkeypatch, {"nodate": {"feed": {}, "entries": [_entry()]}})
+    def test_a_feed_without_a_channel_date_is_read_by_its_entries(self, monkeypatch):
+        # An RSS 2.0 channel without <lastBuildDate>
+        table = self._run(monkeypatch, {"nodate": {"feed": {}, "entries": [_entry()]}})
+        assert table.put_item.call_count == 1
+
+    def test_a_fetch_that_times_out_does_not_stop_the_other_feeds(self, monkeypatch):
+        def parse(url):
+            if url == "slow":
+                raise TimeoutError("timed out")
+            return self.FEED_OK
+
+        monkeypatch.setattr(crawler, "feedparser", MagicMock(parse=parse))
+        monkeypatch.setattr(crawler, "recently_published", lambda pub: True)
+        table = MagicMock()
+        monkeypatch.setattr(crawler, "table", table)
+        with pytest.raises(crawler.CrawlError, match="slow"):
+            crawler.handler({"notifierName": "N", "notifier": {"rssUrl": {"slow": "slow", "ok": "ok"}}}, None)
+        assert table.put_item.call_count == 1
 
     def test_a_readable_feed_with_bozo_set_is_still_crawled(self, monkeypatch):
         # bozo is also set for feeds that parse, for example after a character encoding override
@@ -284,3 +301,64 @@ class TestCrawlFailures:
         assert len(errors) == 1 and errors[0].startswith("RSS broken (broken) of N failed:")
         assert '"bozo_exception"' in capsys.readouterr().out
         assert not [r for r in caplog.records if "bozo_exception" in r.getMessage()]
+
+
+def _rfc822(days_ago):
+    when = datetime.datetime.now() - datetime.timedelta(days=days_ago)
+    return when.strftime("%a, %d %b %Y %H:%M:%S GMT")
+
+
+class TestEntryDates:
+    """Entries are checked against the 7-day window by their own date"""
+
+    def _crawl(self, monkeypatch, feed):
+        monkeypatch.setattr(crawler, "feedparser", MagicMock(parse=lambda url: feed))
+        table = MagicMock()
+        monkeypatch.setattr(crawler, "table", table)
+        crawler.handler({"notifierName": "N", "notifier": {"rssUrl": {"f": "f"}}}, None)
+        return [c.kwargs["Item"]["url"] for c in table.put_item.call_args_list]
+
+    def test_an_entry_without_a_date_does_not_stop_the_rest_of_the_feed(self, monkeypatch):
+        entries = [
+            {"link": "https://e/1", "title": "1", "published": _rfc822(1)},
+            {"link": "https://e/nodate", "title": "x"},
+            {"link": "https://e/bad", "title": "y", "published": "not a date"},
+            {"link": "https://e/2", "title": "2", "published": _rfc822(2)},
+        ]
+        assert self._crawl(monkeypatch, {"feed": {}, "entries": entries}) == ["https://e/1", "https://e/2"]
+
+    def test_an_entry_with_only_an_updated_date_is_read(self, monkeypatch):
+        entries = [{"link": "https://e/atom", "title": "A", "updated": _rfc822(1)}]
+        assert self._crawl(monkeypatch, {"feed": {}, "entries": entries}) == ["https://e/atom"]
+
+    def test_an_old_channel_date_does_not_hide_recent_entries(self, monkeypatch):
+        entries = [
+            {"link": "https://e/new", "title": "N", "published": _rfc822(1)},
+            {"link": "https://e/old", "title": "O", "published": _rfc822(30)},
+        ]
+        feed = {"feed": {"updated": _rfc822(30)}, "entries": entries}
+        assert self._crawl(monkeypatch, feed) == ["https://e/new"]
+
+    def test_entry_date_prefers_published(self):
+        entry = {"published": "Tue, 24 Nov 2026 00:00:00 GMT", "updated": "Wed, 25 Nov 2026 00:00:00 GMT"}
+        assert crawler.entry_date(entry) == "Tue, 24 Nov 2026 00:00:00 GMT"
+
+
+class TestFetchTimeout:
+    def test_sockets_without_their_own_timeout_get_the_feed_timeout(self):
+        assert socket.getdefaulttimeout() == crawler.FEED_TIMEOUT_SECONDS
+
+    def test_a_host_that_never_answers_times_out(self):
+        # feedparser fetches with urllib and no timeout, which opens its socket with
+        # socket.create_connection and the default timeout. The server accepts the connection
+        # (into its backlog) and never answers.
+        server = socket.create_server(("127.0.0.1", 0))
+        previous = socket.getdefaulttimeout()
+        socket.setdefaulttimeout(0.5)
+        try:
+            with socket.create_connection(server.getsockname()) as conn, pytest.raises(TimeoutError):
+                conn.sendall(b"GET /feed HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                conn.recv(1)
+        finally:
+            socket.setdefaulttimeout(previous)
+            server.close()

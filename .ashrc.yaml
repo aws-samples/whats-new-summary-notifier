@@ -19,3 +19,15 @@ scanners:
     enabled: false
   trivy:
     enabled: false
+
+global_settings:
+  suppressions:
+    # glob 7.2.3 comes only from Jest 29 and ts-jest (dev dependencies); it is
+    # not in the Lambda functions or the console. The fix is in glob 14.0.6,
+    # and neither Jest 29 (glob ^7) nor Jest 30 (glob ^13) can use it.
+    - path: node_modules/glob/package.json
+      rule_id: GHSA-c6wh-w8c3-cv3g
+      package_name: glob
+      package_version: 7.2.3
+      reason: Dev-only glob 7.2.3 from Jest; no patched 7.x or 13.x release
+      expires: "2027-03-31"
