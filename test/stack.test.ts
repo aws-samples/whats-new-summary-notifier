@@ -213,7 +213,7 @@ describe('WhatsNewSummaryNotifierStack', () => {
 
   test('alarms on IteratorAge, the failure queue, dropped crawls and failed articles, without actions', () => {
     const template = createStack();
-    template.resourceCountIs('AWS::CloudWatch::Alarm', 4);
+    template.resourceCountIs('AWS::CloudWatch::Alarm', 5);
     template.hasResourceProperties('AWS::CloudWatch::Alarm', {
       MetricName: 'Failed',
       Namespace: 'WhatsNewSummaryNotifier',
@@ -273,7 +273,7 @@ describe('WhatsNewSummaryNotifierStack', () => {
         },
       },
     });
-    template.resourceCountIs('AWS::CloudWatch::Alarm', 5);
+    template.resourceCountIs('AWS::CloudWatch::Alarm', 6);
     template.hasResourceProperties('AWS::CloudWatch::Alarm', {
       MetricName: 'RelevanceFailOpen',
       Namespace: 'WhatsNewSummaryNotifier',
@@ -282,6 +282,57 @@ describe('WhatsNewSummaryNotifierStack', () => {
       Threshold: 1,
       ComparisonOperator: 'GreaterThanOrEqualToThreshold',
     });
+  });
+
+  test('alarms when half of the summarized articles of an hour fell back to a later model', () => {
+    const template = createStack();
+    const fallbackAlarms = Object.values(template.findResources('AWS::CloudWatch::Alarm'))
+      .map((a) => (a as { Properties: Record<string, unknown> }).Properties)
+      .filter((p) => JSON.stringify(p.Metrics ?? []).includes('ModelFallback'));
+    expect(fallbackAlarms).toHaveLength(1);
+    const alarm = fallbackAlarms[0];
+    expect(alarm).toMatchObject({
+      Threshold: 0.5,
+      EvaluationPeriods: 1,
+      ComparisonOperator: 'GreaterThanOrEqualToThreshold',
+      TreatMissingData: 'notBreaching',
+    });
+    const metrics = alarm.Metrics as Array<{
+      Id: string;
+      Expression?: string;
+      ReturnData?: boolean;
+      MetricStat?: {
+        Metric: { Namespace: string; MetricName: string; Dimensions: Array<{ Name: string; Value: unknown }> };
+        Period: number;
+        Stat: string;
+      };
+    }>;
+    const expression = metrics.find((m) => m.Expression);
+    expect(expression?.Expression).toBe('fallback / MAX([notified + failed, fallback])');
+    const inputs = Object.fromEntries(metrics.filter((m) => m.MetricStat).map((m) => [m.Id, m.MetricStat]));
+    expect(Object.keys(inputs).sort()).toEqual(['failed', 'fallback', 'notified']);
+    const names: Record<string, string> = { fallback: 'ModelFallback', notified: 'Notified', failed: 'Failed' };
+    for (const [id, stat] of Object.entries(inputs)) {
+      expect(stat).toMatchObject({
+        Metric: {
+          Namespace: 'WhatsNewSummaryNotifier',
+          MetricName: names[id],
+          Dimensions: [{ Name: 'FunctionName', Value: { Ref: expect.stringMatching(/^NotifyNewEntry/) } }],
+        },
+        Period: 3600,
+        Stat: 'Sum',
+      });
+    }
+    expect(alarm.AlarmActions).toBeUndefined();
+
+    // With `alarms`, it gets the same actions as NotifyFailedAlarm
+    const topicArn = 'arn:aws:sns:us-east-1:123456789012:wnsn-alarms';
+    const withActions = Object.values(createStack({ alarms: { topicArn } }).findResources('AWS::CloudWatch::Alarm'))
+      .map((a) => (a as { Properties: Record<string, unknown> }).Properties)
+      .filter((p) => JSON.stringify(p.Metrics ?? []).includes('ModelFallback'));
+    expect(withActions).toHaveLength(1);
+    expect(withActions[0].AlarmActions).toEqual([topicArn]);
+    expect(withActions[0].OKActions).toEqual([topicArn]);
   });
 
   describe('alarm notifications', () => {
@@ -367,7 +418,7 @@ describe('WhatsNewSummaryNotifierStack', () => {
       const none = createStack();
       expect(JSON.stringify(none.findResources('AWS::CloudWatch::Alarm'))).not.toContain('"Invocations"');
       const template = createStack({ alarms: { noNewEntriesDays: 3 } });
-      template.resourceCountIs('AWS::CloudWatch::Alarm', 5);
+      template.resourceCountIs('AWS::CloudWatch::Alarm', 6);
       template.hasResourceProperties('AWS::CloudWatch::Alarm', {
         MetricName: 'Invocations',
         Namespace: 'AWS/Lambda',

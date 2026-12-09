@@ -322,10 +322,10 @@ aws logs describe-log-groups --log-group-name-prefix WhatsNewSummaryNotifier --q
 | `Filtered` | `filter.categories` か `topics` の判定で記事を外した | - |
 | `Failed` | 記事をあきらめ、項目に `summary_status` = `failed` を書いた（Webhook の 4xx、モデルを使う権限が無い、本文が無い、再試行を使い切った） | 1 時間の合計が 1 以上 |
 | `RelevanceFailOpen` | `topics` の判定でどのモデルからも有効な答えが返らず、判定なしで投稿した | 1 時間の合計が 1 以上。`filter.topics` のある notifier があるときだけ |
-| `ModelFallback` | 要約で `modelIds` の次のモデルに切り替えた（スロットリング、`AccessDeniedException`、想定外の出力など） | - |
+| `ModelFallback` | 要約で `modelIds` の次のモデルに切り替えた（スロットリング、`AccessDeniedException`、想定外の出力など） | 1 時間の `ModelFallback / (Notified + Failed)` >= 0.5 |
 | `DescriptionFallback` | 記事のページが使えず、RSS の説明文を要約した | - |
 
-`Notified + Filtered + Failed` がその期間に処理を終えた記事の数なので、`ModelFallback` や `DescriptionFallback` をその割合としてグラフにできます。再試行した記録は、そのたびに劣化の数だけを入れた行を書きます。どの記事・notifier・モデルかはメトリクスでは分からないので、EMF の行の前後のログで確かめます。Bedrock のトークン数、レイテンシー、スロットリングはモデルごとに `AWS/Bedrock` 名前空間にあるので、数え直しません。費用は us-east-1 で、カスタムメトリクス 6 個が 1 個あたり月 0.30 ドル（1 スタックで 1.80 ドル）、アラームが 1 個あたり月 0.10 ドルです（[CloudWatch の料金](https://aws.amazon.com/cloudwatch/pricing/)）。
+`Notified + Filtered + Failed` がその期間に処理を終えた記事の数なので、`ModelFallback` や `DescriptionFallback` をその割合としてグラフにできます。`ModelFallbackAlarm` は、1 時間に要約した記事（`Notified + Failed`。フィルターで外した記事は要約しません）の半分以上が後ろのモデルに切り替えたときに ALARM になります。`modelIds` に有効でないモデルがあると、後ろのモデルが使えるあいだは `Failed` には出ずにここに出ます。どのモデルがなぜ失敗したかは、通知 Lambda のログで `falling back to next model` を検索してください。記事の少ない時間帯には、スロットリング 1 回でも ALARM になることがあります。再試行した記録は、そのたびに劣化の数だけを入れた行を書きます。どの記事・notifier・モデルかはメトリクスでは分からないので、EMF の行の前後のログで確かめます。Bedrock のトークン数、レイテンシー、スロットリングはモデルごとに `AWS/Bedrock` 名前空間にあるので、数え直しません。費用は us-east-1 で、カスタムメトリクス 6 個が 1 個あたり月 0.30 ドル（1 スタックで 1.80 ドル）、アラームが読むメトリクス 1 個あたり月 0.10 ドル（3 個を読む `ModelFallbackAlarm` は 0.30 ドル）です（[CloudWatch の料金](https://aws.amazon.com/cloudwatch/pricing/)）。
 
 ### クロールが失敗したとき
 クローラーは notifier のすべての RSS フィードを読んでから、フィードを取得・解析できなかった（15 秒応答しないホストを含む）、記事を DynamoDB に書けなかった（保存済みの記事は失敗ではありません）のどちらかがあれば失敗します。7 日の判定は記事ごとの日付（`pubDate`、Atom では `updated`）で行います。読める日付の無い記事はレベル WARNING のログ（`skip an entry without a readable date`）を出して飛ばし、クロールの失敗にはしません。失敗したクロールは Lambda が 2 回（1 分後と、さらに 2 分後）再試行し、そのあと捨てます。次の毎時のクロールがフィードの直近 7 日分を読み直すので、問題が数日のうちに直れば記事は失われません。
