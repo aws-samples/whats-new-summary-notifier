@@ -134,6 +134,64 @@ describe('deploy.sh Bedrock model check', () => {
     expect(deployedContext(r)).toMatchObject({ modelIds: ['us.openai.gpt-6.1-sol', HAIKU] });
   });
 
+  describe('--config file modelIds', () => {
+    const configFile = (content: unknown) => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wnsn-config-'));
+      dirs.push(dir);
+      const file = path.join(dir, 'tenant.json');
+      fs.writeFileSync(file, typeof content === 'string' ? content : JSON.stringify(content));
+      return file;
+    };
+    const FILE_IDS = ['us.openai.gpt-6.1-sol', HAIKU];
+
+    test('the file modelIds are checked and deployed', () => {
+      const r = run([], [...deployArgs, '--config', configFile({ tenant: 'team', modelIds: FILE_IDS })]);
+      expect(r.status).toBe(0);
+      expect(callsOf(r, 'converse').map(modelOf)).toEqual(FILE_IDS);
+      expect(deployedContext(r)).toMatchObject({ modelIds: FILE_IDS, modelRegion: 'us-east-1' });
+    });
+
+    test('--model-ids wins over the file', () => {
+      const file = configFile({ modelIds: FILE_IDS });
+      const r = run([], [...deployArgs, '--config', file, '--model-ids', 'global.anthropic.claude-sonnet-5']);
+      expect(r.status).toBe(0);
+      expect(callsOf(r, 'converse').map(modelOf)).toEqual(['global.anthropic.claude-sonnet-5']);
+      expect(deployedContext(r)).toMatchObject({ modelIds: ['global.anthropic.claude-sonnet-5'] });
+    });
+
+    test('a file without modelIds uses cdk.json', () => {
+      const r = run([], [...deployArgs, '--config', configFile({ tenant: 'team' })]);
+      expect(r.status).toBe(0);
+      expect(callsOf(r, 'converse').map(modelOf)).toEqual(DEFAULT_IDS);
+      expect(deployedContext(r)).toMatchObject({ modelIds: DEFAULT_IDS });
+    });
+
+    test.each([
+      ['a string', { modelIds: HAIKU }],
+      ['an empty list', { modelIds: [] }],
+      ['a list with a non-string', { modelIds: [HAIKU, 1] }],
+      ['an ID that is not a model ID', { modelIds: ['a b'] }],
+    ])('modelIds that is %s stops with exit 1 before any AWS call', (_, content) => {
+      const r = run([], [...deployArgs, '--config', configFile(content)]);
+      expect(r.status).toBe(1);
+      expect(r.stdout).toMatch(/modelIds must be a non-empty list of model IDs \(from .*tenant\.json\)|Not a model ID/);
+      expect(r.calls).toEqual([]);
+    });
+
+    test('a file that is not JSON stops with exit 1 before any AWS call', () => {
+      const r = run([], [...deployArgs, '--config', configFile('{ not json')]);
+      expect(r.status).toBe(1);
+      expect(r.calls).toEqual([]);
+    });
+
+    test('--skip-model-check still deploys the file modelIds', () => {
+      const r = run([], [...deployArgs, '--config', configFile({ modelIds: FILE_IDS }), '--skip-model-check']);
+      expect(r.status).toBe(0);
+      expect(callsOf(r, 'converse')).toHaveLength(0);
+      expect(deployedContext(r)).toMatchObject({ modelIds: FILE_IDS });
+    });
+  });
+
   test('an ID that is not a model ID stops before any AWS call', () => {
     const r = run([], [...deployArgs, '--model-ids', 'a b']);
     expect(r.status).toBe(1);

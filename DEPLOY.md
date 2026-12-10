@@ -52,7 +52,7 @@ In the agreement commands, use the model ID without the `global.` or `us.` prefi
 
 #### deploy.sh checks the models first
 
-`deploy.sh` checks every model it deploys (`modelIds` in `cdk.json`, or `--model-ids`, and each notifier's `filter.modelIds`) before it creates anything, by calling each model once with your credentials (a short request, billed at the model's normal rate). It passes the checked list to the build, so the deployed models are the checked ones. If a model has never been called in the account and your credentials may subscribe, this first call enables it and accepts its license terms, as a first call from the Amazon Bedrock console does; `--skip-model-check` skips the check.
+`deploy.sh` checks every model it deploys (`--model-ids`, else `modelIds` in the `--config` file, else `modelIds` in `cdk.json`, and each notifier's `filter.modelIds`) before it creates anything, by calling each model once with your credentials (a short request, billed at the model's normal rate). It passes the checked list to the build, so the deployed models are the checked ones. If a model has never been called in the account and your credentials may subscribe, this first call enables it and accepts its license terms, as a first call from the Amazon Bedrock console does; `--skip-model-check` skips the check.
 
 When a model is not enabled yet, `deploy.sh` shows the license terms and asks you to type `accept`; in non-interactive mode it enables the models only with `--accept-model-terms` and otherwise stops with exit code 3. It enables a model with its public offer and calls it again to confirm. When your credentials cannot subscribe, or a model has more than one offer (a private offer), it stops with exit code 4 and writes `model-access-request-<account>-<date>.md` for your administrator. After the administrator has enabled the models, run `bash deploy.sh --check-models-only` with the same options, then deploy. A call can succeed during the first 15 minutes even when the subscription fails later, so after a model is enabled, run `--check-models-only` again 15 minutes later to be sure. Enabling a model needs AWS CLI 2.27.42 or later (exit code 5 otherwise).
 
@@ -158,6 +158,8 @@ Deploy with the config file:
 ```bash
 bash deploy.sh --config tenants/myteam.json --webhook-url "https://..."
 ```
+
+`deploy.sh` checks and deploys the file's `modelIds` (`--model-ids` wins over it; without either, `modelIds` in `cdk.json` is used). When the file cannot be read as JSON, or its `modelIds` is not a non-empty list of model IDs, `deploy.sh` stops with exit code 1 before it calls AWS.
 
 Or directly with CDK:
 

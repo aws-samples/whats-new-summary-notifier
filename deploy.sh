@@ -61,7 +61,8 @@ Options:
                         Also alarm when no new article arrives for N days (1-7)
                         Pass the same alarm options on every update: a deploy
                         without them removes the alarm notifications
-  --model-ids ID,ID,... Models to summarize with (default: modelIds in cdk.json).
+  --model-ids ID,ID,... Models to summarize with (default: modelIds in the
+                        --config file, else modelIds in cdk.json).
                         The checked list is the one deployed
   --accept-model-terms  Enable the models that are not enabled yet and accept
                         their license terms without asking
@@ -204,22 +205,38 @@ if [[ "$CHECK_MODELS_ONLY" == true && ( "$SKIP_MODEL_CHECK" == true || "$DESTROY
   echo "--check-models-only cannot be used with --skip-model-check or --destroy"; exit 1
 fi
 
-# The models to deploy: --model-ids, or modelIds in the cdk.json next to this script.
-# They are passed to the build (CDK_CONTEXT_JSON below), so the models checked here are
-# the models deployed even when the cdk.json that CodeBuild clones from GitHub differs.
+# The models to deploy: --model-ids, else modelIds in the --config file, else modelIds in the
+# cdk.json next to this script. They are passed to the build (CDK_CONTEXT_JSON below), so the
+# models checked here are the models deployed even when the cdk.json that CodeBuild clones from
+# GitHub differs. The build gives CDK_CONTEXT_JSON precedence over the --config file, so the
+# file's modelIds only reach the stack through here.
 if [[ "$DESTROY" == false ]]; then
-  MODEL_SETTINGS=$(MODEL_IDS_ARG="$MODEL_IDS_ARG" CDK_JSON="$(dirname "$0")/cdk.json" python3 -c '
+  if [[ -n "$CONFIG_FILE" && -f "$CONFIG_FILE" ]]; then CONFIG_PATH="$CONFIG_FILE"; else CONFIG_PATH=""; fi
+  MODEL_SETTINGS=$(MODEL_IDS_ARG="$MODEL_IDS_ARG" CONFIG_PATH="$CONFIG_PATH" CDK_JSON="$(dirname "$0")/cdk.json" python3 -c '
 import json, os, re, sys
-arg, path = os.environ["MODEL_IDS_ARG"], os.environ["CDK_JSON"]
+arg, config, path = os.environ["MODEL_IDS_ARG"], os.environ["CONFIG_PATH"], os.environ["CDK_JSON"]
 try:
     ctx = json.load(open(path)).get("context", {})
 except (OSError, ValueError) as e:
-    if not arg:
-        sys.exit("Cannot read modelIds from %s (%s). Pass --model-ids." % (path, e))
-    ctx = {}
-ids = [i.strip() for i in arg.split(",") if i.strip()] if arg else ctx.get("modelIds")
+    ctx = None
+    cdk_error = e
+ids, source = None, "--model-ids"
+if arg:
+    ids = [i.strip() for i in arg.split(",") if i.strip()]
+elif config:
+    try:
+        file_ctx = json.load(open(config))
+    except (OSError, ValueError) as e:
+        sys.exit("Cannot read %s (%s)" % (config, e))
+    if isinstance(file_ctx, dict) and "modelIds" in file_ctx:
+        ids, source = file_ctx["modelIds"], config
+if ids is None:
+    if ctx is None:
+        sys.exit("Cannot read modelIds from %s (%s). Pass --model-ids." % (path, cdk_error))
+    ids, source = ctx.get("modelIds"), path
 if not isinstance(ids, list) or not ids or not all(isinstance(i, str) for i in ids):
-    sys.exit("modelIds must be a non-empty list of model IDs (from --model-ids or %s)" % path)
+    sys.exit("modelIds must be a non-empty list of model IDs (from %s)" % source)
+ctx = ctx or {}
 for i in ids:
     if not re.fullmatch(r"[A-Za-z0-9._:/-]+", i):
         sys.exit("Not a model ID: %s" % i)
@@ -546,7 +563,7 @@ else
   results=" ${RESULTS[*]} "
   if [[ "$results" == *" error "* || "$results" == *" unchecked "* ]]; then
     echo ""
-    echo "Could not check every model. Fix the model IDs (--model-ids or modelIds in cdk.json)"
+    echo "Could not check every model. Fix the model IDs (--model-ids, or modelIds in the --config file or cdk.json)"
     echo "or try again later; --skip-model-check deploys without the check. Nothing was created."
     exit 1
   fi
