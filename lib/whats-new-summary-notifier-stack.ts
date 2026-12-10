@@ -7,7 +7,7 @@ import { Role, Policy, ServicePrincipal, PolicyStatement, Effect } from 'aws-cdk
 import { Runtime, StartingPosition, FilterCriteria, FilterRule, LoggingFormat } from 'aws-cdk-lib/aws-lambda';
 import { DynamoEventSource, SqsDlq } from 'aws-cdk-lib/aws-lambda-event-sources';
 import { Queue, QueueEncryption } from 'aws-cdk-lib/aws-sqs';
-import { Alarm, CfnAlarm, ComparisonOperator, Metric, TreatMissingData } from 'aws-cdk-lib/aws-cloudwatch';
+import { Alarm, CfnAlarm, ComparisonOperator, MathExpression, Metric, TreatMissingData } from 'aws-cdk-lib/aws-cloudwatch';
 import { SnsAction } from 'aws-cdk-lib/aws-cloudwatch-actions';
 import { ITopic, Topic } from 'aws-cdk-lib/aws-sns';
 import { EmailSubscription } from 'aws-cdk-lib/aws-sns-subscriptions';
@@ -298,6 +298,31 @@ export class WhatsNewSummaryNotifierStack extends Stack {
           'An article was not notified and its item has summary_status=failed; the item\'s failure_reason and the notify Lambda log ("is not notified") say why',
         metric: notifyMetric('Failed'),
         threshold: 1,
+        evaluationPeriods: 1,
+        comparisonOperator: ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+        treatMissingData: TreatMissingData.NOT_BREACHING,
+      })
+    );
+    // ModelFallback: summarizing moved on to the next model. A model that is not enabled
+    // (AccessDeniedException) shows only here while a later model works, so alarm when at least
+    // half of the summarized articles of an hour fell back. Notified + Failed approximates them
+    // (Filtered articles are not summarized); MAX keeps the share at most 1 when retried records
+    // fall back again before they finish. One throttled call in a busy hour stays below it.
+    alarms.push(
+      new Alarm(this, 'ModelFallbackAlarm', {
+        alarmDescription:
+          'At least half of the summarized articles of an hour fell back to a later model in modelIds: a model may not be enabled (AccessDeniedException) or is throttled. Search the notify Lambda log for "falling back to next model"',
+        metric: new MathExpression({
+          expression: 'fallback / MAX([notified + failed, fallback])',
+          usingMetrics: {
+            fallback: notifyMetric('ModelFallback'),
+            notified: notifyMetric('Notified'),
+            failed: notifyMetric('Failed'),
+          },
+          period: Duration.hours(1),
+          label: 'Share of summarized articles that fell back',
+        }),
+        threshold: 0.5,
         evaluationPeriods: 1,
         comparisonOperator: ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
         treatMissingData: TreatMissingData.NOT_BREACHING,
