@@ -159,7 +159,14 @@ Deploy with the config file:
 bash deploy.sh --config tenants/myteam.json --webhook-url "https://..."
 ```
 
-`deploy.sh` checks and deploys the file's `modelIds` (`--model-ids` wins over it; without either, `modelIds` in `cdk.json` is used). When the file cannot be read as JSON, or its `modelIds` is not a non-empty list of model IDs, `deploy.sh` stops with exit code 1 before it calls AWS.
+`deploy.sh` reads the file on your machine and sends every key in it to the build, so the file does not need to be in the repository that CodeBuild clones. Options win over the file, and the file wins over `cdk.json`:
+
+- `--tenant` wins over `tenant`, and `--model-ids` over `modelIds` (without either, `modelIds` in `cdk.json` is used). `deploy.sh` checks the models it deploys, in the file's `modelRegion` when the file sets one.
+- The file's `notifiers` are deployed as they are, and the webhook URL is stored in the SSM parameter they name in `webhookUrlParameterName` (`--ssm-param` renames it). Every notifier in the file must use the same parameter, because `deploy.sh` stores one webhook URL; for several webhooks, use `cdk deploy -c config=...`. `--destination` or `--language` replaces the file's notifiers with one notifier built from the options, as without a file, and the interactive wizard asks for them only when the file has no `notifiers`.
+- `--alarm-email` and `--alarm-topic-arn` replace where the file's `alarms` send the notifications, and `--no-new-entries-days` replaces its `noNewEntriesDays`; the other alarm settings of the file stay.
+- The other keys, such as `summarizers` and `lambdaLogFormat`, are deployed from the file.
+
+When the file is missing or cannot be read as JSON, is not a JSON object, or has `modelIds`, `notifiers`, `alarms`, `summarizers` or `modelRegion` of the wrong shape, `deploy.sh` stops with exit code 1 before it calls AWS.
 
 Or directly with CDK:
 
@@ -167,7 +174,7 @@ Or directly with CDK:
 cdk deploy -c config=tenants/myteam.json
 ```
 
-**Priority order** (highest first): config file values **override** `cdk.json` defaults. Only tenant-specific differences need to be in the config file.
+**Priority order** (highest first): `deploy.sh` options, then config file values, then `cdk.json` defaults. A key in the config file replaces the whole key in `cdk.json` (for example, `summarizers` in the file replaces every summarizer of `cdk.json`). Only tenant-specific differences need to be in the config file.
 
 | Resource | Production | Test (`--tenant test`) |
 |---|---|---|
@@ -298,7 +305,7 @@ Without `alarms`, the stack's CloudWatch alarms have no actions and nobody is to
 | `topicArn` | An existing SNS standard topic in the stack's Region (for example one that forwards to Slack with Amazon Q Developer in chat applications). The stack only adds it to the alarms' actions and does not change the topic or its policy, so the topic policy must let `cloudwatch.amazonaws.com` publish. Use this for a topic encrypted with a customer managed key; the key policy must also let `cloudwatch.amazonaws.com` use `kms:Decrypt` and `kms:GenerateDataKey*` |
 | `noNewEntriesDays` | Also create an alarm that goes into ALARM when no new article reached the notify Lambda for this many days in a row (1 to 7). It counts the articles of all notifiers of the stack together, so it does not tell which feed stopped. It catches what the crawler alarm cannot: a feed whose articles carry no date and are skipped, a moved feed, a disabled schedule rule. A new alarm waits 2 days before it evaluates, so a new stack is not in ALARM before its first crawl. What's New has new articles almost every day; for feeds with quiet weeks, leave it out or use a larger number |
 
-Set `email` or `topicArn`, not both; `noNewEntriesDays` works with either of them, or alone (the alarm then has no actions). `cdk synth` stops with a message when the value has the wrong shape or the topic is in another Region. With `deploy.sh`, pass `--alarm-email <address>` or `--alarm-topic-arn <ARN>` (the interactive wizard also asks for an email) and optionally `--no-new-entries-days <N>`; the script sends them to the build as `alarms`. Pass the same options on every update: an update without it removes the notifications. The Management Console has an "Alarm notifications" section in the GUI editor, and an update pre-fills it with the setting the stack was deployed with.
+Set `email` or `topicArn`, not both; `noNewEntriesDays` works with either of them, or alone (the alarm then has no actions). `cdk synth` stops with a message when the value has the wrong shape or the topic is in another Region. With `deploy.sh`, pass `--alarm-email <address>` or `--alarm-topic-arn <ARN>` (the interactive wizard also asks for an email) and optionally `--no-new-entries-days <N>`; the script sends them to the build as `alarms`, on top of `alarms` in the `--config` file. Pass the same options on every update, or keep `alarms` in the `--config` file: an update without either removes the notifications. The Management Console has an "Alarm notifications" section in the GUI editor, and an update pre-fills it with the setting the stack was deployed with.
 
 - **Confirm the subscription.** After the deploy, SNS sends a confirmation email to the address. Nothing is delivered until someone clicks the link in it (check the spam folder). SNS deletes a subscription that is not confirmed within 48 hours. Deploying again with the same address does not send a new confirmation email, because the stack's subscription resource has not changed: change `email` to another value (or remove it) and deploy, then set it back and deploy again, or subscribe the address again in the SNS console (that subscription is then outside the stack).
 - **Test it.** After confirming, `aws cloudwatch set-alarm-state --alarm-name <alarm name> --state-value ALARM --state-reason test` sends one notification; the alarm returns to its real state at the next evaluation.

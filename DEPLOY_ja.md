@@ -158,7 +158,14 @@ cp tenants/test.example.json tenants/myteam.json
 bash deploy.sh --config tenants/myteam.json --webhook-url "https://..."
 ```
 
-`deploy.sh` は、ファイルの `modelIds` を確かめてデプロイします（`--model-ids` を付けるとそちらが優先され、どちらもなければ `cdk.json` の `modelIds` を使います）。ファイルを JSON として読めないとき、`modelIds` がモデル ID の空でないリストでないときは、AWS を呼ぶ前に終了コード 1 で止まります。
+`deploy.sh` はファイルを手元で読み、すべてのキーをビルドに渡します。CodeBuild が clone するリポジトリにファイルを置く必要はありません。オプションはファイルより、ファイルは `cdk.json` より優先されます。
+
+- `--tenant` は `tenant` より、`--model-ids` は `modelIds` より優先されます（どちらもなければ `cdk.json` の `modelIds` を使います）。`deploy.sh` はデプロイするモデルを確かめます。ファイルに `modelRegion` があれば、そのリージョンで確かめます。
+- ファイルの `notifiers` はそのままデプロイされ、Webhook URL は notifier の `webhookUrlParameterName` の SSM パラメータに保存されます（`--ssm-param` で名前を変えられます）。`deploy.sh` が保存する Webhook URL は 1 つなので、ファイルの notifier はすべて同じパラメータを使う必要があります。Webhook が複数あるときは `cdk deploy -c config=...` を使ってください。`--destination` か `--language` を付けると、ファイルがないときと同じく、オプションから作った 1 つの notifier がファイルの notifiers の代わりにデプロイされます。対話モードで送信先と言語を尋ねるのは、ファイルに `notifiers` がないときだけです。
+- `--alarm-email` と `--alarm-topic-arn` は、ファイルの `alarms` の通知先を置き換えます。`--no-new-entries-days` はファイルの `noNewEntriesDays` を置き換えます。ファイルのそのほかのアラーム設定は残ります。
+- `summarizers` や `lambdaLogFormat` など、そのほかのキーはファイルの値がデプロイされます。
+
+ファイルがないとき、JSON として読めないとき、JSON オブジェクトでないとき、`modelIds`・`notifiers`・`alarms`・`summarizers`・`modelRegion` の形が違うときは、AWS を呼ぶ前に終了コード 1 で止まります。
 
 CDK を直接使う場合:
 
@@ -166,7 +173,7 @@ CDK を直接使う場合:
 cdk deploy -c config=tenants/myteam.json
 ```
 
-**設定の優先順位**: 設定ファイルの値は `cdk.json` のデフォルト値を**上書き**します。設定ファイルにはテナント固有の差分のみ記載すれば OK です。
+**設定の優先順位**（高い順）: `deploy.sh` のオプション、設定ファイルの値、`cdk.json` のデフォルト値の順です。設定ファイルに書いたキーは、`cdk.json` の同じキーを丸ごと置き換えます（たとえばファイルに `summarizers` を書くと、`cdk.json` の summarizer はすべて使われません）。設定ファイルにはテナント固有の差分のみ記載すれば OK です。
 
 | リソース | 本番 | テスト (`--tenant test`) |
 |---|---|---|
@@ -297,7 +304,7 @@ cdk deploy
 | `topicArn` | スタックと同じリージョンにある既存の SNS 標準トピック（Amazon Q Developer in chat applications で Slack に流すトピックなど）。スタックはアラームのアクションに足すだけで、トピックとそのポリシーは変えないので、トピックポリシーで `cloudwatch.amazonaws.com` に発行を許してください。カスタマー管理キーで暗号化したトピックはこちらを使います。キーポリシーで `cloudwatch.amazonaws.com` に `kms:Decrypt` と `kms:GenerateDataKey*` も許してください |
 | `noNewEntriesDays` | 新しい記事がこの日数（1〜7）続けて通知 Lambda に届かなかったときに ALARM になるアラームも作ります。スタックの全 notifier の記事を合わせて数えるので、どのフィードが止まったかは分かりません。クローラーのアラームでは拾えないもの（記事に日付が無くて読み飛ばされるフィード、移転したフィード、無効になったスケジュールのルール）を拾います。新しいアラームは作られてから 2 日は評価しないので、新しいスタックが最初のクロールの前に ALARM になることはありません。What's New はほぼ毎日新しい記事があります。静かな週があるフィードでは、書かないか大きめの数にしてください |
 
-`email` と `topicArn` はどちらか 1 つだけを書きます。`noNewEntriesDays` はどちらとも、また単独でも書けます（単独のときアラームにアクションはありません）。値の形が違うとき、トピックが別のリージョンにあるときは、`cdk synth` がメッセージを出して止まります。`deploy.sh` では `--alarm-email <アドレス>` か `--alarm-topic-arn <ARN>` を付け、必要なら `--no-new-entries-days <N>` も付けます（対話モードでもメールアドレスを尋ねます）。スクリプトがこれらの値を `alarms` としてビルドに渡します。更新のたびに同じオプションを付けてください。付けずに更新すると通知が外れます。Management Console では GUI エディタの「Alarm notifications」に入力します。更新のときは、スタックがデプロイされたときの設定が入った状態で開きます。
+`email` と `topicArn` はどちらか 1 つだけを書きます。`noNewEntriesDays` はどちらとも、また単独でも書けます（単独のときアラームにアクションはありません）。値の形が違うとき、トピックが別のリージョンにあるときは、`cdk synth` がメッセージを出して止まります。`deploy.sh` では `--alarm-email <アドレス>` か `--alarm-topic-arn <ARN>` を付け、必要なら `--no-new-entries-days <N>` も付けます（対話モードでもメールアドレスを尋ねます）。スクリプトがこれらの値を、`--config` のファイルの `alarms` に重ねて、`alarms` としてビルドに渡します。更新のたびに同じオプションを付けるか、`--config` のファイルに `alarms` を書いておいてください。どちらもなしに更新すると通知が外れます。Management Console では GUI エディタの「Alarm notifications」に入力します。更新のときは、スタックがデプロイされたときの設定が入った状態で開きます。
 
 - **購読を確認する。** デプロイのあと、SNS がそのアドレスに確認のメールを送ります。メールのリンクを押すまで何も届きません（迷惑メールのフォルダも見てください）。48 時間以内に確認されない購読は SNS が消します。同じアドレスのまま再デプロイしても、スタックの購読のリソースは変わらないので確認のメールは送り直されません。`email` を一度別の値にして（または消して）デプロイし、戻してもう一度デプロイするか、SNS のコンソールで同じアドレスを購読し直してください（その購読はスタックの外のものになります）。
 - **試す。** 確認のあと、`aws cloudwatch set-alarm-state --alarm-name <アラーム名> --state-value ALARM --state-reason test` で通知が 1 通届きます。アラームは次の評価で本来の状態に戻ります。
