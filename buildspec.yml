@@ -20,7 +20,9 @@ phases:
           CDK_ARGS="$CDK_ARGS -c config=$CONFIG_FILE"
         fi
         if [ -n "$CDK_CONTEXT_JSON" ]; then
-          # Write context JSON to a temp config file and pass via -c config=
+          # Write context JSON to a temp config file and pass via -c config=.
+          # This later -c config= wins over CONFIG_FILE above, so deploy.sh and the
+          # console put every key of their config into CDK_CONTEXT_JSON.
           GENERATED_CONFIG="/tmp/cdk-context-config.json"
           echo "$CDK_CONTEXT_JSON" > "$GENERATED_CONFIG"
           # Add tenant to the config file if set

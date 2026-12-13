@@ -109,6 +109,14 @@ const firstIndex = (r: Result, ...words: string[]) => r.calls.findIndex((c) => i
 const createdAnything = (r: Result) => r.calls.some((c) => ['ssm', 'iam', 'codebuild'].includes(c[0]));
 const requestFiles = (r: Result) => fs.readdirSync(r.cwd).filter((f) => f.startsWith('model-access-request-'));
 
+function configFile(content: unknown): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wnsn-config-'));
+  dirs.push(dir);
+  const file = path.join(dir, 'tenant.json');
+  fs.writeFileSync(file, typeof content === 'string' ? content : JSON.stringify(content));
+  return file;
+}
+
 function deployedContext(r: Result): Record<string, unknown> {
   const build = callsOf(r, 'codebuild', 'start-build')[0];
   const overrides = JSON.parse(build[build.indexOf('--environment-variables-override') + 1]) as { name: string; value: string }[];
@@ -135,13 +143,6 @@ describe('deploy.sh Bedrock model check', () => {
   });
 
   describe('--config file modelIds', () => {
-    const configFile = (content: unknown) => {
-      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wnsn-config-'));
-      dirs.push(dir);
-      const file = path.join(dir, 'tenant.json');
-      fs.writeFileSync(file, typeof content === 'string' ? content : JSON.stringify(content));
-      return file;
-    };
     const FILE_IDS = ['us.openai.gpt-6.1-sol', HAIKU];
 
     test('the file modelIds are checked and deployed', () => {
@@ -336,5 +337,118 @@ describe('deploy.sh Bedrock model check', () => {
     const r = run([], ['--destroy']);
     expect(r.status).toBe(0);
     expect(callsOf(r, 'converse')).toHaveLength(0);
+  });
+});
+
+describe('deploy.sh --config file keys', () => {
+  const NOTIFIER = {
+    destination: 'teams',
+    summarizerName: 'Custom',
+    webhookUrlParameterName: '/WhatsNew/URL/team',
+    rssUrl: { feed: 'https://example.com/feed' },
+    filter: { modelIds: ['us.amazon.nova-3-lite'] },
+  };
+  const FILE = {
+    tenant: 'team',
+    modelRegion: 'us-west-2',
+    // Quotes and backslashes must reach the build unchanged
+    summarizers: { Custom: { outputLanguage: 'English.', persona: 'an "SA" \\ in AWS' } },
+    notifiers: { Feed: NOTIFIER },
+    alarms: { email: 'ops@example.com', noNewEntriesDays: 3 },
+    lambdaLogFormat: 'JSON',
+  };
+  const envOf = (r: Result, name: string) => {
+    const build = callsOf(r, 'codebuild', 'start-build')[0];
+    const overrides = JSON.parse(build[build.indexOf('--environment-variables-override') + 1]) as { name: string; value: string }[];
+    return overrides.find((o) => o.name === name)?.value;
+  };
+  const ssmName = (r: Result, ...words: string[]) => {
+    const c = callsOf(r, 'ssm', ...words)[0];
+    return c[c.indexOf('--name') + 1];
+  };
+
+  test('keys that only the file sets reach the build context', () => {
+    const r = run([], [...deployArgs, '--config', configFile(FILE)]);
+    expect(r.status).toBe(0);
+    expect(deployedContext(r)).toEqual({ ...FILE, modelIds: DEFAULT_IDS });
+    expect(envOf(r, 'TENANT')).toBe('team');
+    // The file's modelRegion and the notifier's filter.modelIds are checked too
+    expect(callsOf(r, 'converse').map(modelOf)).toEqual([...DEFAULT_IDS, 'us.amazon.nova-3-lite']);
+    expect(callsOf(r, 'converse').every((c) => c[c.indexOf('--region') + 1] === 'us-west-2')).toBe(true);
+    // The webhook URL goes into the parameter the file's notifiers read
+    expect(ssmName(r, 'put-parameter')).toBe('/WhatsNew/URL/team');
+    expect(r.stdout).toContain('Alarms:      ops@example.com');
+  });
+
+  test('options win over the file', () => {
+    const r = run(
+      [],
+      [...deployArgs, '--config', configFile(FILE), '--tenant', 'other', '--destination', 'slack', '--alarm-topic-arn', 'arn:aws:sns:us-east-1:123456789012:ops']
+    );
+    expect(r.status).toBe(0);
+    const ctx = deployedContext(r);
+    expect(ctx.tenant).toBe('other');
+    // --destination builds one notifier instead of the file's
+    expect(ctx.notifiers).toEqual({
+      AwsWhatsNew: expect.objectContaining({ destination: 'slack', summarizerName: 'AwsSolutionsArchitectJapanese', webhookUrlParameterName: '/WhatsNew/URL/other' }),
+    });
+    // --alarm-topic-arn replaces the file's email and keeps its other alarm settings
+    expect(ctx.alarms).toEqual({ topicArn: 'arn:aws:sns:us-east-1:123456789012:ops', noNewEntriesDays: 3 });
+    expect(ctx).toMatchObject({ summarizers: FILE.summarizers, lambdaLogFormat: 'JSON', modelRegion: 'us-west-2' });
+    expect(envOf(r, 'TENANT')).toBe('other');
+  });
+
+  test('--ssm-param renames the parameter of the file notifiers', () => {
+    const r = run([], [...deployArgs, '--config', configFile(FILE), '--ssm-param', '/Custom/Hook']);
+    expect(r.status).toBe(0);
+    expect(deployedContext(r).notifiers).toEqual({ Feed: { ...NOTIFIER, webhookUrlParameterName: '/Custom/Hook' } });
+    expect(ssmName(r, 'put-parameter')).toBe('/Custom/Hook');
+  });
+
+  test('cdk.json values stay for the keys the file does not set', () => {
+    const r = run([], [...deployArgs, '--config', configFile({ tenant: 'team' })]);
+    expect(r.status).toBe(0);
+    const ctx = deployedContext(r);
+    expect(ctx).toMatchObject({ tenant: 'team', modelIds: DEFAULT_IDS, modelRegion: 'us-east-1' });
+    expect(ctx).not.toHaveProperty('summarizers');
+    expect(ctx).not.toHaveProperty('alarms');
+    expect(ssmName(r, 'put-parameter')).toBe('/WhatsNew/URL/team');
+  });
+
+  test('interactive: the file notifiers are used without asking for destination and language', () => {
+    // only the alarm email is asked (Enter); the tenant comes from the file
+    const r = run([], ['--webhook-url', 'https://hooks.slack.com/services/T/B/x', '--config', configFile(FILE)], '\n');
+    expect(r.status).toBe(0);
+    expect(r.stdout).toMatch(/Notifiers: from .*tenant\.json/);
+    expect(r.stdout).not.toMatch(/Notification destination:/);
+    expect(deployedContext(r).notifiers).toEqual({ Feed: NOTIFIER });
+  });
+
+  test('--destroy deletes the parameter the file notifiers read', () => {
+    const r = run([], ['--destroy', '--config', configFile(FILE)]);
+    expect(r.status).toBe(0);
+    expect(ssmName(r, 'delete-parameter')).toBe('/WhatsNew/URL/team');
+  });
+
+  test.each([
+    ['a missing file', null, /Cannot read the --config file/],
+    ['not JSON', '{ not json', /Cannot read the --config file/],
+    ['not an object', [1], /must hold a JSON object/],
+    ['notifiers that are not an object', { notifiers: [NOTIFIER] }, /notifiers in .* must be an object of notifier objects/],
+    [
+      'notifiers with two webhook parameters',
+      { notifiers: { A: NOTIFIER, B: { ...NOTIFIER, webhookUrlParameterName: '/Other' } } },
+      /must have the same webhookUrlParameterName/,
+    ],
+    ['alarms that are not an object', { alarms: 'ops@example.com' }, /alarms in .* must be an object/],
+    ['a modelRegion that is not a Region', { modelRegion: 'us east' }, /modelRegion in .* must be a Region name/],
+  ])('%s stops with exit 1 before any AWS call', (_, content, message) => {
+    const file = content === null ? path.join(os.tmpdir(), 'wnsn-no-such-config.json') : configFile(content);
+    for (const args of [deployArgs, ['--destroy']]) {
+      const r = run([], [...args, '--config', file]);
+      expect(r.status).toBe(1);
+      expect(r.stdout).toMatch(message);
+      expect(r.calls).toEqual([]);
+    }
   });
 });

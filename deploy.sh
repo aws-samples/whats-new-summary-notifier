@@ -40,6 +40,8 @@ MODEL_IDS_ARG=""
 ACCEPT_MODEL_TERMS=false
 CHECK_MODELS_ONLY=false
 SKIP_MODEL_CHECK=false
+NOTIFIER_FLAGS=false
+USE_FILE_NOTIFIERS=false
 
 # Defined before the argument loop below: -h calls it there.
 usage() {
@@ -51,9 +53,15 @@ Options:
   --destination TYPE    Notification destination: slack, teams or googlechat
                         (Google Chat is a preview; default: slack)
   --language LANG       Summary language: japanese or english (default: japanese)
+                        Either option replaces the notifiers of the --config file
+                        with one notifier built from the options
   --webhook-url URL     Webhook URL for notifications
-  --ssm-param NAME      SSM Parameter Store name (default: auto-generated)
-  --config FILE         Tenant config JSON file (e.g., tenants/test.json)
+  --ssm-param NAME      SSM Parameter Store name for the webhook URL (default: the
+                        webhookUrlParameterName of the --config file's notifiers,
+                        else auto-generated)
+  --config FILE         Tenant config JSON file (e.g., tenants/test.json). Every
+                        key in it is deployed; the options above and below win
+                        over the file, and the file wins over cdk.json
   --alarm-email ADDR    Email the stack's alarms (ALARM and OK) to this address;
                         confirm the subscription email SNS sends after the deploy
   --alarm-topic-arn ARN Send the stack's alarms to this existing SNS topic instead
@@ -89,8 +97,8 @@ EOF
 while [[ $# -gt 0 ]]; do
   case $1 in
     --tenant)         TENANT="$2"; shift 2 ;;
-    --destination)    DESTINATION="$2"; shift 2 ;;
-    --language)       LANGUAGE="$2"; shift 2 ;;
+    --destination)    DESTINATION="$2"; NOTIFIER_FLAGS=true; shift 2 ;;
+    --language)       LANGUAGE="$2"; NOTIFIER_FLAGS=true; shift 2 ;;
     --webhook-url)    WEBHOOK_URL="$2"; shift 2 ;;
     --ssm-param)      SSM_PARAM_NAME="$2"; shift 2 ;;
     --config)         CONFIG_FILE="$2"; shift 2 ;;
@@ -131,9 +139,48 @@ ask_required() {
   done
 }
 
-if [[ -n "$CONFIG_FILE" && -f "$CONFIG_FILE" ]]; then
+# The --config file is read here, on this machine: CodeBuild clones the source from GitHub,
+# where the file usually does not exist, so its keys reach the stack only in CDK_CONTEXT_JSON
+# (built below). Checked here so a broken file stops before anything is created.
+if [[ -n "$CONFIG_FILE" ]]; then
   echo "Loading config from: $CONFIG_FILE"
-  TENANT="${TENANT:-$(python3 -c "import json; d=json.load(open('$CONFIG_FILE')); print(d.get('tenant',''))")}"
+  CONFIG_INFO=$(CONFIG_FILE="$CONFIG_FILE" python3 -c '
+import json, os, re, sys
+path = os.environ["CONFIG_FILE"]
+try:
+    d = json.load(open(path))
+except (OSError, ValueError) as e:
+    sys.exit("Cannot read the --config file %s (%s)" % (path, e))
+if not isinstance(d, dict):
+    sys.exit("The --config file %s must hold a JSON object" % path)
+tenant = d.get("tenant", "")
+if not isinstance(tenant, str):
+    sys.exit("tenant in %s must be a string" % path)
+for key in ("alarms", "summarizers"):
+    if key in d and not isinstance(d[key], dict):
+        sys.exit("%s in %s must be an object" % (key, path))
+if "modelRegion" in d and not (isinstance(d["modelRegion"], str) and re.fullmatch(r"[a-z0-9-]+", d["modelRegion"])):
+    sys.exit("modelRegion in %s must be a Region name" % path)
+param = ""
+if "notifiers" in d:
+    n = d["notifiers"]
+    if not isinstance(n, dict) or not n or not all(isinstance(v, dict) for v in n.values()):
+        sys.exit("notifiers in %s must be an object of notifier objects" % path)
+    params = {v.get("webhookUrlParameterName") for v in n.values()}
+    if len(params) != 1 or not all(isinstance(p, str) and re.fullmatch(r"[A-Za-z0-9_./-]+", p) for p in params):
+        sys.exit("Every notifier in %s must have the same webhookUrlParameterName, an SSM parameter name: deploy.sh stores one"
+                 " webhook URL. For notifiers with several webhooks, use cdk deploy -c config=%s" % (path, path))
+    param = params.pop()
+print(tenant)
+print("true" if "notifiers" in d else "false")
+print(param)
+') || exit 1
+  TENANT="${TENANT:-$(sed -n 1p <<< "$CONFIG_INFO")}"
+  # --destination and --language build one notifier from the options, as without a file
+  if [[ "$(sed -n 2p <<< "$CONFIG_INFO")" == true && "$NOTIFIER_FLAGS" == false ]]; then
+    USE_FILE_NOTIFIERS=true
+    SSM_PARAM_NAME="${SSM_PARAM_NAME:-$(sed -n 3p <<< "$CONFIG_INFO")}"
+  fi
 fi
 
 if [[ "$NON_INTERACTIVE" == false && "$DESTROY" == false && "$CHECK_MODELS_ONLY" == false ]]; then
@@ -143,32 +190,37 @@ if [[ "$NON_INTERACTIVE" == false && "$DESTROY" == false && "$CHECK_MODELS_ONLY"
   echo ""
 
   ask "Tenant name (leave empty for default)" "" TENANT
-  echo ""
-  echo "Notification destination:"
-  echo "  1) Slack"
-  echo "  2) Microsoft Teams"
-  echo "  3) Google Chat (preview)"
-  case "$DESTINATION" in
-    teams)      dest_default=2 ;;
-    googlechat) dest_default=3 ;;
-    *)          dest_default=1 ;;
-  esac
-  read -rp "Select [$dest_default]: " dest_choice
-  case "${dest_choice:-$dest_default}" in
-    2) DESTINATION="teams" ;;
-    3) DESTINATION="googlechat" ;;
-    *) DESTINATION="slack" ;;
-  esac
+  if [[ "$USE_FILE_NOTIFIERS" == true ]]; then
+    echo ""
+    echo "Notifiers: from $CONFIG_FILE (webhook URL parameter $SSM_PARAM_NAME)"
+  else
+    echo ""
+    echo "Notification destination:"
+    echo "  1) Slack"
+    echo "  2) Microsoft Teams"
+    echo "  3) Google Chat (preview)"
+    case "$DESTINATION" in
+      teams)      dest_default=2 ;;
+      googlechat) dest_default=3 ;;
+      *)          dest_default=1 ;;
+    esac
+    read -rp "Select [$dest_default]: " dest_choice
+    case "${dest_choice:-$dest_default}" in
+      2) DESTINATION="teams" ;;
+      3) DESTINATION="googlechat" ;;
+      *) DESTINATION="slack" ;;
+    esac
 
-  echo ""
-  echo "Summary language:"
-  echo "  1) Japanese"
-  echo "  2) English"
-  read -rp "Select [1]: " lang_choice
-  case "${lang_choice:-1}" in
-    2) LANGUAGE="english" ;;
-    *) LANGUAGE="japanese" ;;
-  esac
+    echo ""
+    echo "Summary language:"
+    echo "  1) Japanese"
+    echo "  2) English"
+    read -rp "Select [1]: " lang_choice
+    case "${lang_choice:-1}" in
+      2) LANGUAGE="english" ;;
+      *) LANGUAGE="japanese" ;;
+    esac
+  fi
 
   echo ""
   ask_required "Webhook URL" WEBHOOK_URL
@@ -206,13 +258,11 @@ if [[ "$CHECK_MODELS_ONLY" == true && ( "$SKIP_MODEL_CHECK" == true || "$DESTROY
 fi
 
 # The models to deploy: --model-ids, else modelIds in the --config file, else modelIds in the
-# cdk.json next to this script. They are passed to the build (CDK_CONTEXT_JSON below), so the
-# models checked here are the models deployed even when the cdk.json that CodeBuild clones from
-# GitHub differs. The build gives CDK_CONTEXT_JSON precedence over the --config file, so the
-# file's modelIds only reach the stack through here.
+# cdk.json next to this script (modelRegion: the file, else cdk.json). They are passed to the
+# build (CDK_CONTEXT_JSON below), so the models checked here are the models deployed even when
+# the cdk.json that CodeBuild clones from GitHub differs.
 if [[ "$DESTROY" == false ]]; then
-  if [[ -n "$CONFIG_FILE" && -f "$CONFIG_FILE" ]]; then CONFIG_PATH="$CONFIG_FILE"; else CONFIG_PATH=""; fi
-  MODEL_SETTINGS=$(MODEL_IDS_ARG="$MODEL_IDS_ARG" CONFIG_PATH="$CONFIG_PATH" CDK_JSON="$(dirname "$0")/cdk.json" python3 -c '
+  MODEL_SETTINGS=$(MODEL_IDS_ARG="$MODEL_IDS_ARG" CONFIG_PATH="$CONFIG_FILE" CDK_JSON="$(dirname "$0")/cdk.json" python3 -c '
 import json, os, re, sys
 arg, config, path = os.environ["MODEL_IDS_ARG"], os.environ["CONFIG_PATH"], os.environ["CDK_JSON"]
 try:
@@ -220,16 +270,13 @@ try:
 except (OSError, ValueError) as e:
     ctx = None
     cdk_error = e
+# Read and checked above
+file_ctx = json.load(open(config)) if config else {}
 ids, source = None, "--model-ids"
 if arg:
     ids = [i.strip() for i in arg.split(",") if i.strip()]
-elif config:
-    try:
-        file_ctx = json.load(open(config))
-    except (OSError, ValueError) as e:
-        sys.exit("Cannot read %s (%s)" % (config, e))
-    if isinstance(file_ctx, dict) and "modelIds" in file_ctx:
-        ids, source = file_ctx["modelIds"], config
+elif "modelIds" in file_ctx:
+    ids, source = file_ctx["modelIds"], config
 if ids is None:
     if ctx is None:
         sys.exit("Cannot read modelIds from %s (%s). Pass --model-ids." % (path, cdk_error))
@@ -240,7 +287,7 @@ ctx = ctx or {}
 for i in ids:
     if not re.fullmatch(r"[A-Za-z0-9._:/-]+", i):
         sys.exit("Not a model ID: %s" % i)
-print(ctx.get("modelRegion") or "us-east-1")
+print(file_ctx.get("modelRegion") or ctx.get("modelRegion") or "us-east-1")
 print(",".join(ids))
 ') || exit 1
   MODEL_REGION=$(sed -n 1p <<< "$MODEL_SETTINGS")
@@ -364,17 +411,54 @@ EOBS
   exit 0
 fi
 
-NOTIFIERS_JSON=$(cat <<EOJSON
-{
-  "AwsWhatsNew": {
-    "destination": "$DESTINATION",
-    "summarizerName": "$SUMMARIZER_NAME",
-    "webhookUrlParameterName": "$SSM_PARAM_NAME",
-    "rssUrl": {"What's new": "https://aws.amazon.com/about-aws/whats-new/recent/feed/"}
-  }
-}
-EOJSON
-)
+#-----------------------------------------------------------------------------
+# Build the CDK context for the build
+#-----------------------------------------------------------------------------
+# Every key of the --config file, then the options on top: the build passes this JSON as the
+# last -c config=, so it wins over cdk.json and over any file at CONFIG_FILE in the source.
+CDK_CONTEXT_JSON=$(CONFIG_PATH="$CONFIG_FILE" USE_FILE_NOTIFIERS="$USE_FILE_NOTIFIERS" TENANT="$TENANT" \
+  DESTINATION="$DESTINATION" SUMMARIZER_NAME="$SUMMARIZER_NAME" SSM_PARAM_NAME="$SSM_PARAM_NAME" \
+  ALARM_EMAIL="$ALARM_EMAIL" ALARM_TOPIC_ARN="$ALARM_TOPIC_ARN" NO_NEW_ENTRIES_DAYS="$NO_NEW_ENTRIES_DAYS" \
+  MODEL_IDS="$MODEL_IDS" MODEL_REGION="$MODEL_REGION" python3 -c '
+import json, os
+e = os.environ
+# Read and checked above
+ctx = json.load(open(e["CONFIG_PATH"])) if e["CONFIG_PATH"] else {}
+ctx.pop("config", None)
+if e["USE_FILE_NOTIFIERS"] == "true":
+    # All of them use one parameter (checked above); --ssm-param renames it
+    for n in ctx["notifiers"].values():
+        n["webhookUrlParameterName"] = e["SSM_PARAM_NAME"]
+else:
+    ctx["notifiers"] = {
+        "AwsWhatsNew": {
+            "destination": e["DESTINATION"],
+            "summarizerName": e["SUMMARIZER_NAME"],
+            "webhookUrlParameterName": e["SSM_PARAM_NAME"],
+            "rssUrl": {"What'"'"'s new": "https://aws.amazon.com/about-aws/whats-new/recent/feed/"},
+        }
+    }
+ctx["modelIds"] = e["MODEL_IDS"].split(",")
+ctx["modelRegion"] = e["MODEL_REGION"]
+if e["TENANT"]:
+    ctx["tenant"] = e["TENANT"]
+alarms = dict(ctx.get("alarms") or {})
+# --alarm-email and --alarm-topic-arn replace where the file sends the alarms
+if e["ALARM_EMAIL"] or e["ALARM_TOPIC_ARN"]:
+    alarms.pop("email", None)
+    alarms.pop("topicArn", None)
+    if e["ALARM_EMAIL"]:
+        alarms["email"] = e["ALARM_EMAIL"]
+    else:
+        alarms["topicArn"] = e["ALARM_TOPIC_ARN"]
+if e["NO_NEW_ENTRIES_DAYS"]:
+    alarms["noNewEntriesDays"] = int(e["NO_NEW_ENTRIES_DAYS"])
+if alarms:
+    ctx["alarms"] = alarms
+else:
+    ctx.pop("alarms", None)
+print(json.dumps(ctx))
+')
 
 #-----------------------------------------------------------------------------
 # Check the Bedrock models before anything is created
@@ -390,11 +474,15 @@ EOJSON
 CHECK_IDS=()
 while IFS= read -r id; do
   if [[ -n "$id" ]]; then CHECK_IDS+=("$id"); fi
-done <<< "$(MODEL_IDS="$MODEL_IDS" python3 -c "
+done <<< "$(CDK_CONTEXT_JSON="$CDK_CONTEXT_JSON" python3 -c "
 import json, os
-ids = os.environ['MODEL_IDS'].split(',')
-for n in json.loads('''$NOTIFIERS_JSON''').values():
-    ids += (n.get('filter') or {}).get('modelIds') or []
+ctx = json.loads(os.environ['CDK_CONTEXT_JSON'])
+ids = list(ctx['modelIds'])
+for n in ctx['notifiers'].values():
+    f = n.get('filter')
+    # A filter of the wrong shape is reported by the stack at synth
+    if isinstance(f, dict) and isinstance(f.get('modelIds'), list):
+        ids += [i for i in f['modelIds'] if isinstance(i, str)]
 print('\n'.join(dict.fromkeys(ids)))
 ")"
 
@@ -782,32 +870,10 @@ aws codebuild update-project \
   --environment "{\"type\":\"LINUX_CONTAINER\",\"image\":\"$CODEBUILD_IMAGE\",\"computeType\":\"BUILD_GENERAL1_MEDIUM\",\"privilegedMode\":true}" \
   --service-role "$ROLE_ARN" > /dev/null
 
-#-----------------------------------------------------------------------------
-# Build CDK context override JSON
-#-----------------------------------------------------------------------------
-CDK_CONTEXT_JSON=$(ALARM_EMAIL="$ALARM_EMAIL" ALARM_TOPIC_ARN="$ALARM_TOPIC_ARN" NO_NEW_ENTRIES_DAYS="$NO_NEW_ENTRIES_DAYS" MODEL_IDS="$MODEL_IDS" MODEL_REGION="$MODEL_REGION" python3 -c "
+ENV_OVERRIDES=$(TENANT="$TENANT" CONFIG_FILE="$CONFIG_FILE" CDK_CONTEXT_JSON="$CDK_CONTEXT_JSON" python3 -c '
 import json, os
-ctx = {
-    'notifiers': json.loads('''$NOTIFIERS_JSON'''),
-    'modelIds': os.environ['MODEL_IDS'].split(','),
-    'modelRegion': os.environ['MODEL_REGION'],
-}
-alarms = {k: v for k, v in (('email', os.environ['ALARM_EMAIL']), ('topicArn', os.environ['ALARM_TOPIC_ARN'])) if v}
-if os.environ['NO_NEW_ENTRIES_DAYS']:
-    alarms['noNewEntriesDays'] = int(os.environ['NO_NEW_ENTRIES_DAYS'])
-if alarms:
-    ctx['alarms'] = alarms
-print(json.dumps(ctx))
-")
-
-ENV_OVERRIDES=$(cat <<EOJSON
-[
-  {"name":"TENANT","value":"${TENANT}","type":"PLAINTEXT"},
-  {"name":"CONFIG_FILE","value":"${CONFIG_FILE}","type":"PLAINTEXT"},
-  {"name":"CDK_CONTEXT_JSON","value":$(python3 -c "import json; print(json.dumps('''$CDK_CONTEXT_JSON'''))"),"type":"PLAINTEXT"}
-]
-EOJSON
-)
+print(json.dumps([{"name": k, "value": os.environ[k], "type": "PLAINTEXT"} for k in ("TENANT", "CONFIG_FILE", "CDK_CONTEXT_JSON")]))
+')
 
 #-----------------------------------------------------------------------------
 # Start build
@@ -815,10 +881,21 @@ EOJSON
 echo ""
 echo "Starting CodeBuild deployment..."
 echo "  Stack:       $STACK_NAME"
-echo "  Destination: $DESTINATION"
-echo "  Language:    $LANGUAGE"
+if [[ "$USE_FILE_NOTIFIERS" == true ]]; then
+  echo "  Notifiers:   from $CONFIG_FILE"
+else
+  echo "  Destination: $DESTINATION"
+  echo "  Language:    $LANGUAGE"
+fi
+if [[ -n "$CONFIG_FILE" ]]; then
+  echo "  Config:      $CONFIG_FILE"
+fi
 echo "  SSM Param:   $SSM_PARAM_NAME"
-echo "  Alarms:      ${ALARM_EMAIL:-${ALARM_TOPIC_ARN:-(no notifications)}}"
+echo "  Alarms:      $(CDK_CONTEXT_JSON="$CDK_CONTEXT_JSON" python3 -c '
+import json, os
+a = json.loads(os.environ["CDK_CONTEXT_JSON"]).get("alarms") or {}
+print(a.get("email") or a.get("topicArn") or "(no notifications)")
+')"
 echo ""
 
 BUILD_ID=$(aws codebuild start-build \

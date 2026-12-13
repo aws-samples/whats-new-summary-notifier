@@ -77,6 +77,7 @@ cdk deploy -c config=tenants/test.json  # 設定ファイル指定
 # CloudShell デプロイ（推奨）
 bash deploy.sh
 bash deploy.sh --tenant test --non-interactive --webhook-url "..." --destination slack --language japanese
+bash deploy.sh --config tenants/test.json --non-interactive --webhook-url "..."  # ファイルの全キーをデプロイ
 
 # スタック削除
 cdk destroy
