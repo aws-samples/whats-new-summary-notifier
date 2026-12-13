@@ -31,3 +31,10 @@ global_settings:
       package_version: 7.2.3
       reason: Dev-only glob 7.2.3 from Jest; no patched 7.x or 13.x release
       expires: "2027-03-31"
+    # The Jest snapshot of the synthesized template holds CDK logical IDs such
+    # as ...newsCrawler830BBE7E46CED0DA, which detect-secrets reads as
+    # high-entropy strings. The snapshot is generated from the stack code and
+    # cdk.json, which are scanned themselves; asset hashes in it are masked.
+    - path: test/__snapshots__/*.snap
+      rule_id: SECRET-BASE64-HIGH-ENTROPY-STRING
+      reason: CDK logical IDs in the generated template snapshot, not secrets
