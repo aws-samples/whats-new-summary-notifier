@@ -19,6 +19,7 @@
 │       └── requirements.txt
 ├── test/                         # CDK スタックの Jest テスト
 │   ├── stack.test.ts             # リソース構成テスト
+│   ├── stack-snapshot.test.ts    # cdk.json の既定構成のテンプレート全体のスナップショット（__snapshots__/）
 │   └── config.test.ts            # マルチテナント・設定ファイルテスト
 ├── tenants/                      # テナント固有の設定ファイル
 │   └── test.example.json         # テナント設定テンプレート
@@ -44,7 +45,7 @@
 - CDK スタック: `lib/` に配置、1 スタック構成
 - Lambda 関数: `lambda/{機能名}/` に配置、各ディレクトリに `index.py` + `requirements.txt`
 - Lambda テスト: 同ディレクトリに `test_*.py` を配置、pytest で実行（ファイル名はディレクトリをまたいで重ならないようにする）
-- CDK テスト: `test/` に配置、Jest + ts-jest で実行
+- CDK テスト: `test/` に配置、Jest + ts-jest で実行。テンプレートが変わる変更（スタックのコード、cdk.json、aws-cdk-lib の更新など）では `npx jest -u test/stack-snapshot.test.ts` でスナップショットを更新し、差分を確かめてからコミットする
 - Lambda は `PythonFunction` コンストラクト（`@aws-cdk/aws-lambda-python-alpha`）でビルド
 - 設定値は `cdk.json` の `context` で一元管理（ハードコードしない）
 - テナント固有設定は `tenants/*.json` に分離し、`-c config=` で読み込み

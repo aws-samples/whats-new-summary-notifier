@@ -1,0 +1,705 @@
+// Jest Snapshot v1, https://goo.gl/fbAQLP
+
+exports[`default stack template matches the snapshot 1`] = `
+{
+  "Outputs": {
+    "CommitHash": {
+      "Value": "<commit-hash>",
+    },
+  },
+  "Parameters": {
+    "BootstrapVersion": {
+      "Default": "/cdk-bootstrap/hnb659fds/version",
+      "Description": "Version of the CDK Bootstrap resources in this environment, automatically retrieved from SSM Parameter Store. [cdk:skip]",
+      "Type": "AWS::SSM::Parameter::Value<String>",
+    },
+  },
+  "Resources": {
+    "AllowNewsCrawlerLogging9F91B3BD": {
+      "Properties": {
+        "PolicyDocument": {
+          "Statement": [
+            {
+              "Action": [
+                "logs:CreateLogGroup",
+                "logs:CreateLogStream",
+                "logs:PutLogEvents",
+              ],
+              "Effect": "Allow",
+              "Resource": {
+                "Fn::Join": [
+                  "",
+                  [
+                    "arn:aws:logs:",
+                    {
+                      "Ref": "AWS::Region",
+                    },
+                    ":",
+                    {
+                      "Ref": "AWS::AccountId",
+                    },
+                    ":log-group:*",
+                  ],
+                ],
+              },
+            },
+          ],
+          "Version": "2012-10-17",
+        },
+        "PolicyName": "AllowNewsCrawlerLogging9F91B3BD",
+        "Roles": [
+          {
+            "Ref": "NewsCrawlerRole46EB06FE",
+          },
+        ],
+      },
+      "Type": "AWS::IAM::Policy",
+    },
+    "AllowNotifyNewEntryLoggingFD0AF047": {
+      "Properties": {
+        "PolicyDocument": {
+          "Statement": [
+            {
+              "Action": [
+                "logs:CreateLogGroup",
+                "logs:CreateLogStream",
+                "logs:PutLogEvents",
+              ],
+              "Effect": "Allow",
+              "Resource": {
+                "Fn::Join": [
+                  "",
+                  [
+                    "arn:aws:logs:",
+                    {
+                      "Ref": "AWS::Region",
+                    },
+                    ":",
+                    {
+                      "Ref": "AWS::AccountId",
+                    },
+                    ":log-group:*",
+                  ],
+                ],
+              },
+            },
+            {
+              "Action": "bedrock:InvokeModel",
+              "Effect": "Allow",
+              "Resource": "*",
+            },
+          ],
+          "Version": "2012-10-17",
+        },
+        "PolicyName": "AllowNotifyNewEntryLoggingFD0AF047",
+        "Roles": [
+          {
+            "Ref": "NotifyNewEntryRole42E44917",
+          },
+        ],
+      },
+      "Type": "AWS::IAM::Policy",
+    },
+    "CheckUpdateAwsWhatsNew8C3CBC54": {
+      "Properties": {
+        "ScheduleExpression": "cron(0 * * * ? *)",
+        "State": "ENABLED",
+        "Targets": [
+          {
+            "Arn": {
+              "Fn::GetAtt": [
+                "newsCrawler6A3270B9",
+                "Arn",
+              ],
+            },
+            "Id": "Target0",
+            "Input": "{"notifierName":"AwsWhatsNew","notifier":{"destination":"slack","summarizerName":"AwsSolutionsArchitectJapanese","webhookUrlParameterName":"/WhatsNew/URL","rssUrl":{"What’s new":"https://aws.amazon.com/about-aws/whats-new/recent/feed/"}}}",
+            "RetryPolicy": {
+              "MaximumRetryAttempts": 2,
+            },
+          },
+        ],
+      },
+      "Type": "AWS::Events::Rule",
+    },
+    "CheckUpdateAwsWhatsNewAllowEventRuleWhatsNewSummaryNotifierStacknewsCrawler830BBE7E46CED0DA": {
+      "Properties": {
+        "Action": "lambda:InvokeFunction",
+        "FunctionName": {
+          "Fn::GetAtt": [
+            "newsCrawler6A3270B9",
+            "Arn",
+          ],
+        },
+        "Principal": "events.amazonaws.com",
+        "SourceArn": {
+          "Fn::GetAtt": [
+            "CheckUpdateAwsWhatsNew8C3CBC54",
+            "Arn",
+          ],
+        },
+      },
+      "Type": "AWS::Lambda::Permission",
+    },
+    "CrawlerDroppedAlarmDBC47B5A": {
+      "Properties": {
+        "AlarmDescription": "A crawl failed 3 times and was dropped: an RSS feed could not be read or an article could not be written. Search the newsCrawler log group for "ERROR: RSS"",
+        "ComparisonOperator": "GreaterThanOrEqualToThreshold",
+        "Dimensions": [
+          {
+            "Name": "FunctionName",
+            "Value": {
+              "Ref": "newsCrawler6A3270B9",
+            },
+          },
+        ],
+        "EvaluationPeriods": 1,
+        "MetricName": "AsyncEventsDropped",
+        "Namespace": "AWS/Lambda",
+        "Period": 3600,
+        "Statistic": "Sum",
+        "Threshold": 1,
+        "TreatMissingData": "notBreaching",
+      },
+      "Type": "AWS::CloudWatch::Alarm",
+    },
+    "ModelFallbackAlarmDF4952DB": {
+      "Properties": {
+        "AlarmDescription": "At least half of the summarized articles of an hour fell back to a later model in modelIds: a model may not be enabled (AccessDeniedException) or is throttled. Search the notify Lambda log for "falling back to next model"",
+        "ComparisonOperator": "GreaterThanOrEqualToThreshold",
+        "EvaluationPeriods": 1,
+        "Metrics": [
+          {
+            "Expression": "fallback / MAX([notified + failed, fallback])",
+            "Id": "expr_1",
+            "Label": "Share of summarized articles that fell back",
+            "ReturnData": true,
+          },
+          {
+            "Id": "fallback",
+            "MetricStat": {
+              "Metric": {
+                "Dimensions": [
+                  {
+                    "Name": "FunctionName",
+                    "Value": {
+                      "Ref": "NotifyNewEntry0DE3CAEC",
+                    },
+                  },
+                ],
+                "MetricName": "ModelFallback",
+                "Namespace": "WhatsNewSummaryNotifier",
+              },
+              "Period": 3600,
+              "Stat": "Sum",
+            },
+            "ReturnData": false,
+          },
+          {
+            "Id": "notified",
+            "MetricStat": {
+              "Metric": {
+                "Dimensions": [
+                  {
+                    "Name": "FunctionName",
+                    "Value": {
+                      "Ref": "NotifyNewEntry0DE3CAEC",
+                    },
+                  },
+                ],
+                "MetricName": "Notified",
+                "Namespace": "WhatsNewSummaryNotifier",
+              },
+              "Period": 3600,
+              "Stat": "Sum",
+            },
+            "ReturnData": false,
+          },
+          {
+            "Id": "failed",
+            "MetricStat": {
+              "Metric": {
+                "Dimensions": [
+                  {
+                    "Name": "FunctionName",
+                    "Value": {
+                      "Ref": "NotifyNewEntry0DE3CAEC",
+                    },
+                  },
+                ],
+                "MetricName": "Failed",
+                "Namespace": "WhatsNewSummaryNotifier",
+              },
+              "Period": 3600,
+              "Stat": "Sum",
+            },
+            "ReturnData": false,
+          },
+        ],
+        "Threshold": 0.5,
+        "TreatMissingData": "notBreaching",
+      },
+      "Type": "AWS::CloudWatch::Alarm",
+    },
+    "NewsCrawlerLogGroup85936E90": {
+      "DeletionPolicy": "RetainExceptOnCreate",
+      "Properties": {
+        "RetentionInDays": 14,
+      },
+      "Type": "AWS::Logs::LogGroup",
+      "UpdateReplacePolicy": "Retain",
+    },
+    "NewsCrawlerRole46EB06FE": {
+      "Properties": {
+        "AssumeRolePolicyDocument": {
+          "Statement": [
+            {
+              "Action": "sts:AssumeRole",
+              "Effect": "Allow",
+              "Principal": {
+                "Service": "lambda.amazonaws.com",
+              },
+            },
+          ],
+          "Version": "2012-10-17",
+        },
+      },
+      "Type": "AWS::IAM::Role",
+    },
+    "NewsCrawlerRoleDefaultPolicy8F395F01": {
+      "Properties": {
+        "PolicyDocument": {
+          "Statement": [
+            {
+              "Action": [
+                "dynamodb:BatchWriteItem",
+                "dynamodb:DeleteItem",
+                "dynamodb:DescribeTable",
+                "dynamodb:PutItem",
+                "dynamodb:UpdateItem",
+              ],
+              "Effect": "Allow",
+              "Resource": {
+                "Fn::GetAtt": [
+                  "WhatsNewRSSHistory2BF2A5DD",
+                  "Arn",
+                ],
+              },
+            },
+          ],
+          "Version": "2012-10-17",
+        },
+        "PolicyName": "NewsCrawlerRoleDefaultPolicy8F395F01",
+        "Roles": [
+          {
+            "Ref": "NewsCrawlerRole46EB06FE",
+          },
+        ],
+      },
+      "Type": "AWS::IAM::Policy",
+    },
+    "NotifyFailedAlarm1066E5EC": {
+      "Properties": {
+        "AlarmDescription": "An article was not notified and its item has summary_status=failed; the item's failure_reason and the notify Lambda log ("is not notified") say why",
+        "ComparisonOperator": "GreaterThanOrEqualToThreshold",
+        "Dimensions": [
+          {
+            "Name": "FunctionName",
+            "Value": {
+              "Ref": "NotifyNewEntry0DE3CAEC",
+            },
+          },
+        ],
+        "EvaluationPeriods": 1,
+        "MetricName": "Failed",
+        "Namespace": "WhatsNewSummaryNotifier",
+        "Period": 3600,
+        "Statistic": "Sum",
+        "Threshold": 1,
+        "TreatMissingData": "notBreaching",
+      },
+      "Type": "AWS::CloudWatch::Alarm",
+    },
+    "NotifyFailureQueue2AA63E9E": {
+      "DeletionPolicy": "Delete",
+      "Properties": {
+        "MessageRetentionPeriod": 1209600,
+        "SqsManagedSseEnabled": true,
+      },
+      "Type": "AWS::SQS::Queue",
+      "UpdateReplacePolicy": "Delete",
+    },
+    "NotifyFailureQueueAlarmE5929012": {
+      "Properties": {
+        "AlarmDescription": "Articles were not notified after the retries; see the NotifyFailureQueue messages",
+        "ComparisonOperator": "GreaterThanOrEqualToThreshold",
+        "Dimensions": [
+          {
+            "Name": "QueueName",
+            "Value": {
+              "Fn::GetAtt": [
+                "NotifyFailureQueue2AA63E9E",
+                "QueueName",
+              ],
+            },
+          },
+        ],
+        "EvaluationPeriods": 1,
+        "MetricName": "ApproximateNumberOfMessagesVisible",
+        "Namespace": "AWS/SQS",
+        "Period": 300,
+        "Statistic": "Maximum",
+        "Threshold": 1,
+        "TreatMissingData": "notBreaching",
+      },
+      "Type": "AWS::CloudWatch::Alarm",
+    },
+    "NotifyFailureQueuePolicy92CC4FB8": {
+      "Properties": {
+        "PolicyDocument": {
+          "Statement": [
+            {
+              "Action": "sqs:*",
+              "Condition": {
+                "Bool": {
+                  "aws:SecureTransport": "false",
+                },
+              },
+              "Effect": "Deny",
+              "Principal": {
+                "AWS": "*",
+              },
+              "Resource": {
+                "Fn::GetAtt": [
+                  "NotifyFailureQueue2AA63E9E",
+                  "Arn",
+                ],
+              },
+            },
+          ],
+          "Version": "2012-10-17",
+        },
+        "Queues": [
+          {
+            "Ref": "NotifyFailureQueue2AA63E9E",
+          },
+        ],
+      },
+      "Type": "AWS::SQS::QueuePolicy",
+    },
+    "NotifyIteratorAgeAlarmCF9AC6E6": {
+      "Properties": {
+        "AlarmDescription": "The notify Lambda is more than 30 minutes behind the DynamoDB stream",
+        "ComparisonOperator": "GreaterThanThreshold",
+        "Dimensions": [
+          {
+            "Name": "FunctionName",
+            "Value": {
+              "Ref": "NotifyNewEntry0DE3CAEC",
+            },
+          },
+        ],
+        "EvaluationPeriods": 1,
+        "MetricName": "IteratorAge",
+        "Namespace": "AWS/Lambda",
+        "Period": 300,
+        "Statistic": "Maximum",
+        "Threshold": 1800000,
+        "TreatMissingData": "notBreaching",
+      },
+      "Type": "AWS::CloudWatch::Alarm",
+    },
+    "NotifyNewEntry0DE3CAEC": {
+      "DependsOn": [
+        "NotifyNewEntryRoleDefaultPolicy3443AFF6",
+        "NotifyNewEntryRole42E44917",
+      ],
+      "Properties": {
+        "Code": {
+          "S3Bucket": {
+            "Fn::Sub": "cdk-hnb659fds-assets-\${AWS::AccountId}-\${AWS::Region}",
+          },
+          "S3Key": "<asset-hash>.zip",
+        },
+        "Environment": {
+          "Variables": {
+            "DDB_TABLE_NAME": {
+              "Ref": "WhatsNewRSSHistory2BF2A5DD",
+            },
+            "MODEL_IDS": "["global.anthropic.claude-sonnet-5-5","global.anthropic.claude-sonnet-5","global.anthropic.claude-haiku-5-5"]",
+            "MODEL_REGION": "us-east-1",
+            "NOTIFIERS": "{"AwsWhatsNew":{"destination":"slack","summarizerName":"AwsSolutionsArchitectJapanese","webhookUrlParameterName":"/WhatsNew/URL","rssUrl":{"What’s new":"https://aws.amazon.com/about-aws/whats-new/recent/feed/"}}}",
+            "NOTIFY_MAX_ATTEMPTS": "3",
+            "SUMMARIZERS": "{"AwsSolutionsArchitectEnglish":{"outputLanguage":"English.","persona":"solutions architect in AWS"},"AwsSolutionsArchitectJapanese":{"outputLanguage":"Japanese. Each sentence must be output in polite and formal desu/masu style","persona":"solutions architect in AWS"}}",
+          },
+        },
+        "Handler": "index.handler",
+        "LoggingConfig": {
+          "LogGroup": {
+            "Ref": "NotifyNewEntryLogGroup4E83D867",
+          },
+        },
+        "ReservedConcurrentExecutions": 1,
+        "Role": {
+          "Fn::GetAtt": [
+            "NotifyNewEntryRole42E44917",
+            "Arn",
+          ],
+        },
+        "Runtime": "python3.15",
+        "Timeout": 180,
+      },
+      "Type": "AWS::Lambda::Function",
+    },
+    "NotifyNewEntryDynamoDBEventSourceWhatsNewSummaryNotifierStackWhatsNewRSSHistoryA9C758A170453C85": {
+      "Properties": {
+        "BatchSize": 1,
+        "DestinationConfig": {
+          "OnFailure": {
+            "Destination": {
+              "Fn::GetAtt": [
+                "NotifyFailureQueue2AA63E9E",
+                "Arn",
+              ],
+            },
+          },
+        },
+        "EventSourceArn": {
+          "Fn::GetAtt": [
+            "WhatsNewRSSHistory2BF2A5DD",
+            "StreamArn",
+          ],
+        },
+        "FilterCriteria": {
+          "Filters": [
+            {
+              "Pattern": "{"eventName":["INSERT"]}",
+            },
+          ],
+        },
+        "FunctionName": {
+          "Ref": "NotifyNewEntry0DE3CAEC",
+        },
+        "MaximumRecordAgeInSeconds": 21600,
+        "MaximumRetryAttempts": 2,
+        "StartingPosition": "LATEST",
+      },
+      "Type": "AWS::Lambda::EventSourceMapping",
+    },
+    "NotifyNewEntryLogGroup4E83D867": {
+      "DeletionPolicy": "RetainExceptOnCreate",
+      "Properties": {
+        "RetentionInDays": 14,
+      },
+      "Type": "AWS::Logs::LogGroup",
+      "UpdateReplacePolicy": "Retain",
+    },
+    "NotifyNewEntryRole42E44917": {
+      "Properties": {
+        "AssumeRolePolicyDocument": {
+          "Statement": [
+            {
+              "Action": "sts:AssumeRole",
+              "Effect": "Allow",
+              "Principal": {
+                "Service": "lambda.amazonaws.com",
+              },
+            },
+          ],
+          "Version": "2012-10-17",
+        },
+      },
+      "Type": "AWS::IAM::Role",
+    },
+    "NotifyNewEntryRoleDefaultPolicy3443AFF6": {
+      "Properties": {
+        "PolicyDocument": {
+          "Statement": [
+            {
+              "Action": [
+                "sqs:GetQueueAttributes",
+                "sqs:GetQueueUrl",
+                "sqs:SendMessage",
+              ],
+              "Effect": "Allow",
+              "Resource": {
+                "Fn::GetAtt": [
+                  "NotifyFailureQueue2AA63E9E",
+                  "Arn",
+                ],
+              },
+            },
+            {
+              "Action": "dynamodb:ListStreams",
+              "Effect": "Allow",
+              "Resource": "*",
+            },
+            {
+              "Action": [
+                "dynamodb:DescribeStream",
+                "dynamodb:GetRecords",
+                "dynamodb:GetShardIterator",
+              ],
+              "Effect": "Allow",
+              "Resource": {
+                "Fn::GetAtt": [
+                  "WhatsNewRSSHistory2BF2A5DD",
+                  "StreamArn",
+                ],
+              },
+            },
+            {
+              "Action": [
+                "dynamodb:BatchWriteItem",
+                "dynamodb:DeleteItem",
+                "dynamodb:DescribeTable",
+                "dynamodb:PutItem",
+                "dynamodb:UpdateItem",
+              ],
+              "Effect": "Allow",
+              "Resource": {
+                "Fn::GetAtt": [
+                  "WhatsNewRSSHistory2BF2A5DD",
+                  "Arn",
+                ],
+              },
+            },
+            {
+              "Action": [
+                "ssm:DescribeParameters",
+                "ssm:GetParameter",
+                "ssm:GetParameterHistory",
+                "ssm:GetParameters",
+              ],
+              "Effect": "Allow",
+              "Resource": {
+                "Fn::Join": [
+                  "",
+                  [
+                    "arn:",
+                    {
+                      "Ref": "AWS::Partition",
+                    },
+                    ":ssm:",
+                    {
+                      "Ref": "AWS::Region",
+                    },
+                    ":",
+                    {
+                      "Ref": "AWS::AccountId",
+                    },
+                    ":parameter/WhatsNew/URL",
+                  ],
+                ],
+              },
+            },
+          ],
+          "Version": "2012-10-17",
+        },
+        "PolicyName": "NotifyNewEntryRoleDefaultPolicy3443AFF6",
+        "Roles": [
+          {
+            "Ref": "NotifyNewEntryRole42E44917",
+          },
+        ],
+      },
+      "Type": "AWS::IAM::Policy",
+    },
+    "WhatsNewRSSHistory2BF2A5DD": {
+      "DeletionPolicy": "Retain",
+      "Properties": {
+        "AttributeDefinitions": [
+          {
+            "AttributeName": "url",
+            "AttributeType": "S",
+          },
+          {
+            "AttributeName": "notifier_name",
+            "AttributeType": "S",
+          },
+        ],
+        "BillingMode": "PAY_PER_REQUEST",
+        "KeySchema": [
+          {
+            "AttributeName": "url",
+            "KeyType": "HASH",
+          },
+          {
+            "AttributeName": "notifier_name",
+            "KeyType": "RANGE",
+          },
+        ],
+        "StreamSpecification": {
+          "StreamViewType": "NEW_IMAGE",
+        },
+      },
+      "Type": "AWS::DynamoDB::Table",
+      "UpdateReplacePolicy": "Retain",
+    },
+    "newsCrawler6A3270B9": {
+      "DependsOn": [
+        "NewsCrawlerRoleDefaultPolicy8F395F01",
+        "NewsCrawlerRole46EB06FE",
+      ],
+      "Properties": {
+        "Code": {
+          "S3Bucket": {
+            "Fn::Sub": "cdk-hnb659fds-assets-\${AWS::AccountId}-\${AWS::Region}",
+          },
+          "S3Key": "<asset-hash>.zip",
+        },
+        "Environment": {
+          "Variables": {
+            "DDB_TABLE_NAME": {
+              "Ref": "WhatsNewRSSHistory2BF2A5DD",
+            },
+            "NOTIFIERS": "{"AwsWhatsNew":{"destination":"slack","summarizerName":"AwsSolutionsArchitectJapanese","webhookUrlParameterName":"/WhatsNew/URL","rssUrl":{"What’s new":"https://aws.amazon.com/about-aws/whats-new/recent/feed/"}}}",
+          },
+        },
+        "Handler": "index.handler",
+        "LoggingConfig": {
+          "LogGroup": {
+            "Ref": "NewsCrawlerLogGroup85936E90",
+          },
+        },
+        "Role": {
+          "Fn::GetAtt": [
+            "NewsCrawlerRole46EB06FE",
+            "Arn",
+          ],
+        },
+        "Runtime": "python3.15",
+        "Timeout": 60,
+      },
+      "Type": "AWS::Lambda::Function",
+    },
+  },
+  "Rules": {
+    "CheckBootstrapVersion": {
+      "Assertions": [
+        {
+          "Assert": {
+            "Fn::Not": [
+              {
+                "Fn::Contains": [
+                  [
+                    "1",
+                    "2",
+                    "3",
+                    "4",
+                    "5",
+                  ],
+                  {
+                    "Ref": "BootstrapVersion",
+                  },
+                ],
+              },
+            ],
+          },
+          "AssertDescription": "CDK bootstrap stack version 6 required. Please run 'cdk bootstrap' with a recent version of the CDK CLI.",
+        },
+      ],
+    },
+  },
+}
+`;
