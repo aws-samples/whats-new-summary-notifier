@@ -19,8 +19,8 @@
     "context": {
         "modelRegion": "us-east-1",
         "modelIds": [
+            "global.anthropic.claude-sonnet-5-6",
             "global.anthropic.claude-sonnet-5-5",
-            "global.anthropic.claude-sonnet-5",
             "global.anthropic.claude-haiku-5-5"
         ],
         "summarizers": {

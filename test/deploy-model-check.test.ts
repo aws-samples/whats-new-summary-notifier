@@ -33,7 +33,7 @@ process.exit(r.code ?? 0);
 `;
 
 const ACCOUNT = '123456789012';
-const DEFAULT_IDS = ['global.anthropic.claude-sonnet-5-5', 'global.anthropic.claude-sonnet-5', 'global.anthropic.claude-haiku-5-5'];
+const DEFAULT_IDS = ['global.anthropic.claude-sonnet-5-6', 'global.anthropic.claude-sonnet-5-5', 'global.anthropic.claude-haiku-5-5'];
 const HAIKU = 'global.anthropic.claude-haiku-5-5';
 const ok = (stdout = ''): Response => ({ stdout });
 const awsError = (code: string, message: string, operation = 'Converse'): Response => ({
