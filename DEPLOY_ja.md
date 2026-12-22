@@ -33,13 +33,13 @@ Google Chat への通知は preview の機能で、実際の Google Chat スペ�
 - または AWS CLI（2.27.42 以降）で次を実行する。一覧は既定の `modelIds` なので、`modelIds` を変えた場合は合わせて変えてください。
 
   ```bash
-  for MODEL in anthropic.claude-sonnet-5-5 anthropic.claude-sonnet-5 anthropic.claude-haiku-5-5; do
+  for MODEL in anthropic.claude-sonnet-5-6 anthropic.claude-sonnet-5-5 anthropic.claude-haiku-5-5; do
     TOKEN=$(aws bedrock list-foundation-model-agreement-offers --region us-east-1 \
       --model-id "$MODEL" --query 'offers[0].offerToken' --output text)
     aws bedrock create-foundation-model-agreement --region us-east-1 \
       --model-id "$MODEL" --offer-token "$TOKEN"
   done
-  for MODEL in global.anthropic.claude-sonnet-5-5 global.anthropic.claude-sonnet-5 global.anthropic.claude-haiku-5-5; do
+  for MODEL in global.anthropic.claude-sonnet-5-6 global.anthropic.claude-sonnet-5-5 global.anthropic.claude-haiku-5-5; do
     aws bedrock-runtime converse --region us-east-1 --model-id "$MODEL" \
       --messages '[{"role":"user","content":[{"text":"Reply with OK."}]}]' \
       --inference-config '{"maxTokens":16}' --query stopReason --output text

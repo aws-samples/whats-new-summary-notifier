@@ -33,13 +33,13 @@ The default models (`modelIds` in `cdk.json`) are sold through AWS Marketplace. 
 - Or run these AWS CLI commands (version 2.27.42 or later). The list is the default `modelIds`; change it if you changed `modelIds`.
 
   ```bash
-  for MODEL in anthropic.claude-sonnet-5-5 anthropic.claude-sonnet-5 anthropic.claude-haiku-5-5; do
+  for MODEL in anthropic.claude-sonnet-5-6 anthropic.claude-sonnet-5-5 anthropic.claude-haiku-5-5; do
     TOKEN=$(aws bedrock list-foundation-model-agreement-offers --region us-east-1 \
       --model-id "$MODEL" --query 'offers[0].offerToken' --output text)
     aws bedrock create-foundation-model-agreement --region us-east-1 \
       --model-id "$MODEL" --offer-token "$TOKEN"
   done
-  for MODEL in global.anthropic.claude-sonnet-5-5 global.anthropic.claude-sonnet-5 global.anthropic.claude-haiku-5-5; do
+  for MODEL in global.anthropic.claude-sonnet-5-6 global.anthropic.claude-sonnet-5-5 global.anthropic.claude-haiku-5-5; do
     aws bedrock-runtime converse --region us-east-1 --model-id "$MODEL" \
       --messages '[{"role":"user","content":[{"text":"Reply with OK."}]}]' \
       --inference-config '{"maxTokens":16}' --query stopReason --output text

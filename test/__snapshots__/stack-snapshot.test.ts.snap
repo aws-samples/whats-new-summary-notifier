@@ -426,7 +426,7 @@ exports[`default stack template matches the snapshot 1`] = `
             "DDB_TABLE_NAME": {
               "Ref": "WhatsNewRSSHistory2BF2A5DD",
             },
-            "MODEL_IDS": "["global.anthropic.claude-sonnet-5-5","global.anthropic.claude-sonnet-5","global.anthropic.claude-haiku-5-5"]",
+            "MODEL_IDS": "["global.anthropic.claude-sonnet-5-6","global.anthropic.claude-sonnet-5-5","global.anthropic.claude-haiku-5-5"]",
             "MODEL_REGION": "us-east-1",
             "NOTIFIERS": "{"AwsWhatsNew":{"destination":"slack","summarizerName":"AwsSolutionsArchitectJapanese","webhookUrlParameterName":"/WhatsNew/URL","rssUrl":{"What’s new":"https://aws.amazon.com/about-aws/whats-new/recent/feed/"}}}",
             "NOTIFY_MAX_ATTEMPTS": "3",
