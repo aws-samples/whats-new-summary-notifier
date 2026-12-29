@@ -1,7 +1,7 @@
 # 技術スタック
 
 ## IaC / インフラ
-- AWS CDK v2（TypeScript）— aws-cdk-lib ^2.279.0
+- AWS CDK v2（TypeScript）— aws-cdk-lib ^2.280.0
 - `@aws-cdk/aws-lambda-python-alpha` で Python Lambda をビルド（Docker 必須）
 - CodeBuild によるリモートデプロイ（deploy.sh と Management Console 経由、CDK CLI は package.json の `aws-cdk` を `npx cdk` で使用）。イメージは `console/server/codebuild.ts` の `CODEBUILD_IMAGE` と `deploy.sh` の `CODEBUILD_IMAGE` で、2 つが同じ値であることを `test/codebuild-values.test.ts` が確かめる（ビルドの `nodejs:` の版も、`buildspec.yml` と 2 つの destroy の buildspec で同じであることを確かめる）。既存の CodeBuild プロジェクトも、再デプロイ（Console の update を含む）でこのイメージに更新し、destroy のビルドは `imageOverride` でこのイメージを使う
 
