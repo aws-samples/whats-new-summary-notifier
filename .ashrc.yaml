@@ -38,3 +38,22 @@ global_settings:
     - path: test/__snapshots__/*.snap
       rule_id: SECRET-BASE64-HIGH-ENTROPY-STRING
       reason: CDK logical IDs in the generated template snapshot, not secrets
+    # minimatch 11.0.22 is bundled inside aws-cdk-lib 2.280.0, the latest
+    # release, so npm overrides cannot replace it. aws-cdk-lib uses it at synth
+    # time on this repository's own patterns; it is not in the Lambda functions
+    # or the console. The fix is in minimatch 11.0.25. Remove these entries
+    # once an aws-cdk-lib release bundles it.
+    - path: node_modules/aws-cdk-lib/minimatch/package.json
+      rule_id: GHSA-p9q2-3w37-w9wr
+      package_name: minimatch
+      package_version: 11.0.22
+      reason: Bundled in aws-cdk-lib; no release with minimatch 11.0.25 yet
+      expires: "2027-01-31"
+    - path: node_modules/aws-cdk-lib/package.json
+      rule_id: npm-audit-transitive-aws-cdk-lib
+      reason: Bundled minimatch (GHSA-p9q2-3w37-w9wr)
+      expires: "2027-01-31"
+    - path: node_modules/@aws-cdk/aws-lambda-python-alpha/package.json
+      rule_id: npm-audit-transitive-@aws-cdk/aws-lambda-python-alpha
+      reason: Inherits the bundled minimatch of aws-cdk-lib (GHSA-p9q2-3w37-w9wr)
+      expires: "2027-01-31"
