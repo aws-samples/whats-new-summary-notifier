@@ -21,7 +21,7 @@
     "@eslint/js": "^10.0.1",
     "@types/jest": "^30.0.0",
     "@types/node": "^22.15.0",
-    "aws-cdk": "^2.1152.0",
+    "aws-cdk": "^2.1153.0",
     "eslint": "^10.17.0",
     "eslint-config-prettier": "^10.1.8",
     "globals": "^17.4.0",
@@ -33,8 +33,8 @@
     "typescript-eslint": "^8.77.0"
   },
   "dependencies": {
-    "@aws-cdk/aws-lambda-python-alpha": "^2.279.0-alpha.0",
-    "aws-cdk-lib": "^2.279.0",
+    "@aws-cdk/aws-lambda-python-alpha": "^2.280.1-alpha.0",
+    "aws-cdk-lib": "^2.280.1",
     "cdk-nag": "^2.37.55",
     "constructs": "^10.6.0",
     "source-map-support": "^0.5.21"

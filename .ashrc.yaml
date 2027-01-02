@@ -38,3 +38,35 @@ global_settings:
     - path: test/__snapshots__/*.snap
       rule_id: SECRET-BASE64-HIGH-ENTROPY-STRING
       reason: CDK logical IDs in the generated template snapshot, not secrets
+    # minimatch 11.0.22 and @isaacs/nonrecursive-glob-match 1.1.10 are bundled
+    # inside aws-cdk-lib 2.280.1, the latest release, so npm overrides cannot
+    # replace them. aws-cdk-lib uses them at synth time on this repository's own
+    # patterns; they are not in the Lambda functions or the console. The fixes
+    # are in minimatch 11.0.25 and nonrecursive-glob-match 1.1.11. Remove these
+    # entries once an aws-cdk-lib release bundles them.
+    - path: node_modules/aws-cdk-lib/minimatch/package.json
+      rule_id: GHSA-p9q2-3w37-w9wr
+      package_name: minimatch
+      package_version: 11.0.22
+      reason: Bundled in aws-cdk-lib; no release with minimatch 11.0.25 yet
+      expires: "2027-01-31"
+    - path: node_modules/aws-cdk-lib/minimatch/package.json
+      rule_id: GHSA-69rp-mmxg-f33g
+      package_name: minimatch
+      package_version: 11.0.22
+      reason: Bundled in aws-cdk-lib; no release with minimatch 11.0.25 yet
+      expires: "2027-01-31"
+    - path: node_modules/aws-cdk-lib/@isaacs/nonrecursive-glob-match/package.json
+      rule_id: GHSA-69rp-mmxg-f33g
+      package_name: "@isaacs/nonrecursive-glob-match"
+      package_version: 1.1.10
+      reason: Bundled in aws-cdk-lib; no release with nonrecursive-glob-match 1.1.11 yet
+      expires: "2027-01-31"
+    - path: node_modules/aws-cdk-lib/package.json
+      rule_id: npm-audit-transitive-aws-cdk-lib
+      reason: Bundled minimatch (GHSA-p9q2-3w37-w9wr, GHSA-69rp-mmxg-f33g)
+      expires: "2027-01-31"
+    - path: node_modules/@aws-cdk/aws-lambda-python-alpha/package.json
+      rule_id: npm-audit-transitive-@aws-cdk/aws-lambda-python-alpha
+      reason: Inherits the bundled minimatch of aws-cdk-lib (GHSA-p9q2-3w37-w9wr, GHSA-69rp-mmxg-f33g)
+      expires: "2027-01-31"
